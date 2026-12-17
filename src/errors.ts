@@ -1,0 +1,145 @@
+import type { Problem, ResponseMeta } from "./types";
+
+/** The base of every error of this package. */
+export class TargaError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = new.target.name;
+  }
+}
+
+/** The API could not be reached. */
+export class APIConnectionError extends TargaError {}
+
+/** The API did not answer in time. */
+export class APITimeoutError extends APIConnectionError {}
+
+/** A webhook delivery is not signed by Targa, or is too old or too new. */
+export class WebhookVerificationError extends TargaError {}
+
+export interface APIErrorFields {
+  status: number;
+  code: string | null;
+  title: string | null;
+  detail: string | null;
+  pointer: string | null;
+  requestId: string | null;
+  type: string | null;
+  body: Problem;
+  meta: ResponseMeta;
+}
+
+/** The API answered with an error. */
+export class APIError extends TargaError implements APIErrorFields {
+  /** The HTTP status. */
+  readonly status: number;
+  /** The machine code, such as `rate_limited`. `null` when the answer carried none. */
+  readonly code: string | null;
+  /** The fixed title of the code. */
+  readonly title: string | null;
+  /** What went wrong this time. */
+  readonly detail: string | null;
+  /** The field at fault, as a JSON pointer. */
+  readonly pointer: string | null;
+  /** The id of the request. Quote it to support. */
+  readonly requestId: string | null;
+  /** The address of the kind of error. */
+  readonly type: string | null;
+  /** The whole problem body, unknown fields included. */
+  readonly body: Problem;
+  /** The response headers. */
+  readonly meta: ResponseMeta;
+
+  constructor(message: string, fields: APIErrorFields) {
+    super(message);
+    this.status = fields.status;
+    this.code = fields.code;
+    this.title = fields.title;
+    this.detail = fields.detail;
+    this.pointer = fields.pointer;
+    this.requestId = fields.requestId;
+    this.type = fields.type;
+    this.body = fields.body;
+    this.meta = fields.meta;
+  }
+
+  /** Seconds to wait, when the answer said so. */
+  get retryAfter(): number | null {
+    return this.meta.retryAfter;
+  }
+}
+
+/** `unauthorized`: no key, or a key that does not exist or was revoked. */
+export class AuthenticationError extends APIError {}
+/** `forbidden` or `level_required`: the key may not do this. */
+export class PermissionDeniedError extends APIError {}
+/** `not_found`: the thing named does not exist. */
+export class NotFoundError extends APIError {}
+/** `rate_limited`: too many calls per second or in progress. */
+export class RateLimitedError extends APIError {}
+/** `allowance_exhausted`: the free allowance is used up. */
+export class AllowanceExhaustedError extends APIError {}
+/** `spend_limit_reached`: the limit the customer set is reached. */
+export class SpendLimitReachedError extends APIError {}
+/** `payment_required`: no credit left. */
+export class PaymentRequiredError extends APIError {}
+/** A 5xx answer. Safe to retry. */
+export class ServerError extends APIError {}
+
+type ErrorClass = new (message: string, fields: APIErrorFields) => APIError;
+
+const BY_CODE = new Map<string | null, ErrorClass>([
+  ["unauthorized", AuthenticationError],
+  ["forbidden", PermissionDeniedError],
+  ["level_required", PermissionDeniedError],
+  ["not_found", NotFoundError],
+  ["rate_limited", RateLimitedError],
+  ["allowance_exhausted", AllowanceExhaustedError],
+  ["spend_limit_reached", SpendLimitReachedError],
+  ["payment_required", PaymentRequiredError],
+]);
+
+const BY_STATUS = new Map<number, ErrorClass>([
+  [401, AuthenticationError],
+  [403, PermissionDeniedError],
+  [404, NotFoundError],
+]);
+
+function text(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+/** Parses JSON text; `null` when it is not a JSON object. */
+export function parseObject(source: string): Record<string, unknown> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source);
+  } catch {
+    return null;
+  }
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
+}
+
+/** Builds the typed error for an answer of status 400 or more. */
+export function errorFromResponse(status: number, meta: ResponseMeta, body: string): APIError {
+  const problem: Problem = parseObject(body) ?? {};
+  const code = text(problem.code);
+  const title = text(problem.title);
+  const detail = text(problem.detail);
+  const ErrorType =
+    BY_CODE.get(code) ?? BY_STATUS.get(status) ?? (status >= 500 ? ServerError : APIError);
+  const summary = [status, code, title].filter(Boolean).join(" ");
+  return new ErrorType(detail ? `${summary}: ${detail}` : summary, {
+    status,
+    code,
+    title,
+    detail,
+    pointer: text(problem.pointer),
+    requestId: text(problem.request_id) ?? meta.requestId,
+    type: text(problem.type),
+    body: problem,
+    meta,
+  });
+}
