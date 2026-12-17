@@ -12,9 +12,11 @@ export type EventKind = "message" | "edit" | "join" | "leave" | "profile" | "rep
 export type SpaceKind = "room" | "channel" | "direct";
 export type ActorRole = "member" | "staff";
 export type BatchMode = "judge" | "backfill";
-export type Level = "green" | "amber" | "red";
+export type Level = "green" | "amber" | "red" | Other;
 export type Confidence = "low" | "medium" | "high" | Other;
 export type Action = "allow" | "flag" | "remove" | "restrict" | "eject" | "ban";
+/** What a conversation verdict recommends for a partner. */
+export type PartnerAction = "flag" | "remove" | "restrict";
 export type Category =
   | "none"
   | "spam"
@@ -112,7 +114,7 @@ export interface SettingsPatch {
   memory_window?: MemoryWindow;
   conversation_enabled?: boolean;
   conversation_observe?: boolean;
-  conversation_partner_action?: Action;
+  conversation_partner_action?: PartnerAction;
   conversation_case_hours?: number;
   [key: string]: unknown;
 }
@@ -223,7 +225,7 @@ export interface CaseActor {
 
 export interface Verdict {
   id: string;
-  scope?: Scope;
+  scope: Scope;
   space_id: string;
   event_id?: string;
   actor_id?: string;
@@ -239,7 +241,7 @@ export interface Verdict {
   ruleset: string;
   case?: string;
   signals?: Signal[];
-  memory?: { events: number; reach_hours: number; [key: string]: unknown };
+  memory: { events: number; reach_hours: number; [key: string]: unknown };
   /** `spend_limit`, `reader_unavailable`, or `unreachable` on a verdict made locally. */
   degraded?: string;
   events?: CaseEvent[];
@@ -332,7 +334,24 @@ export interface Usage {
 
 export interface WebhookConfig {
   url: string;
-  secret: string;
+  /**
+   * Shown when the webhook is created and when it is rotated. `null` when
+   * `set` changed the address of a webhook that already existed.
+   */
+  secret: string | null;
+  [key: string]: unknown;
+}
+
+/** The answer of `webhook.replay`: how many deliveries were queued. */
+export interface ReplayQueued {
+  queued: number;
+  [key: string]: unknown;
+}
+
+/** The answer of `health`. */
+export interface Health {
+  status: "ok" | Other;
+  ruleset: string;
   [key: string]: unknown;
 }
 
@@ -347,5 +366,16 @@ export interface WebhookEnvelope {
 /** A stored event, as one line of an export. */
 export interface StoredEvent {
   id: string;
+  /** The actor's id. */
+  actor: string;
+  time: string;
+  kind: EventKind | Other;
+  /** `null` for events without text, or once it has left memory. */
+  text?: string | null;
+  reply_to?: string | null;
+  thread?: string | null;
+  level?: Level;
+  category?: Category;
+  case?: string | null;
   [key: string]: unknown;
 }

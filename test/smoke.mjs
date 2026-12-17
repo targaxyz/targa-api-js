@@ -2,7 +2,10 @@
 import assert from "node:assert/strict";
 import { Targa, VERSION, signWebhook, verify } from "../dist/index.js";
 
-const fetch = async () => new Response(JSON.stringify({ id: "vd_1", level: "green" }));
+const fetch = async () =>
+  new Response(JSON.stringify({ id: "vd_1", level: "green", recommended: "allow" }), {
+    headers: { "content-type": "application/json" },
+  });
 const verdict = await new Targa("tg_test_x", { fetch }).check({ id: "e", space: "s", actor: "a" });
 assert.equal(verdict.level, "green");
 const secret = `whsec_${btoa("0123456789abcdef0123456789abcdef")}`;

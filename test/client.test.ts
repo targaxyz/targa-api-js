@@ -6,8 +6,12 @@ import {
   APIError,
   APITimeoutError,
   AuthenticationError,
+  BadRequestError,
+  ConflictError,
   DEFAULT_BASE_URL,
+  IdempotencyInProgressError,
   NotFoundError,
+  PayloadTooLargeError,
   PaymentRequiredError,
   PermissionDeniedError,
   RateLimitedError,
@@ -15,6 +19,7 @@ import {
   SpendLimitReachedError,
   Targa,
   TargaError,
+  UnexpectedResponseError,
   VERSION,
   type EventInput,
 } from "../src/index";
@@ -24,8 +29,10 @@ import {
   CONVERSATION,
   EVENT,
   fail,
+  jsonResponse,
   KEY,
   Mock,
+  NDJSON,
   raw,
   rejection,
   reply,
@@ -69,13 +76,23 @@ describe("construction", () => {
     expect(() => new Targa("")).toThrow(/API key/);
     expect(() => new Targa(KEY, { onUnreachable: "maybe" as "allow" })).toThrow(/onUnreachable/);
     expect(() => new Targa(KEY, { maxRetries: -1 })).toThrow(/maxRetries/);
+    expect(() => new Targa(KEY, { timeoutMs: 0 })).toThrow(/timeoutMs must be more than 0/);
   });
+
+  it.each(["api.targa.dev", "ftp://api.targa.dev", "https://", "", "https://x.test/?a=1", "https://x.test/#h"])(
+    "refuses a base URL that is not absolute http(s): %s",
+    (baseUrl) => {
+      expect(() => new Targa(KEY, { baseUrl })).toThrow(
+        /baseUrl must be an absolute http or https URL/,
+      );
+    },
+  );
 
   it("uses the global fetch, called as a bare function", async () => {
     const seen: unknown[] = [];
     vi.stubGlobal("fetch", function (this: unknown, url: string) {
       seen.push(this, url);
-      return Promise.resolve(new Response(JSON.stringify({ period: "p" })));
+      return Promise.resolve(jsonResponse({ period: "p" }));
     });
     const usage = await new Targa(KEY).usage();
     expect(usage.period).toBe("p");
@@ -229,19 +246,48 @@ describe("check", () => {
     expect(verdict.new_field).toEqual({ nested: [1, { deep: true }] });
   });
 
-  it.each(["<html>", "[1, 2]", "null", "7"])(
-    "rejects a success that is not a JSON object: %s",
-    async (body) => {
-      const mock = new Mock(raw(200, body, { "Targa-Request-Id": "req_7" }));
-      const error = (await rejection(mock.client().check(EVENT))) as APIError;
-      expect(error).toBeInstanceOf(APIError);
-      expect(error.message).toBe("200: the answer is not a JSON object");
-      expect(error.status).toBe(200);
-      expect(error.code).toBeNull();
-      expect(error.requestId).toBe("req_7");
-      expect(mock.requests).toHaveLength(1);
+  it.each([
+    [{}, "<html>", "the answer is not JSON (content type text/plain;charset=UTF-8)"],
+    [{ "content-type": "text/html" }, "<html>", "the answer is not JSON (content type text/html)"],
+    [{ "content-type": "application/json" }, "<html>", "the answer is not a JSON object"],
+    [{ "content-type": "application/json" }, "[1, 2]", "the answer is not a JSON object"],
+    [{ "content-type": "application/json" }, "null", "the answer is not a JSON object"],
+    [{ "content-type": "application/json" }, "7", "the answer is not a JSON object"],
+    [{ "content-type": "application/json" }, "{}", "the answer has no id, level, recommended"],
+    [
+      { "content-type": "application/json; charset=utf-8" },
+      '{"id":"x","level":"green"}',
+      "the answer has no recommended",
+    ],
+  ] as const)(
+    "never makes a green verdict of an answer that is not one (%j %s)",
+    async (headers, body, why) => {
+      for (const onUnreachable of ["allow", "raise"] as const) {
+        const mock = new Mock(raw(200, body, { "Targa-Request-Id": "req_7", ...headers }));
+        const error = (await rejection(
+          mock.client({ onUnreachable }).check(EVENT),
+        )) as UnexpectedResponseError;
+        expect(error).toBeInstanceOf(UnexpectedResponseError);
+        expect(error).toBeInstanceOf(APIError);
+        expect(error.message).toBe(
+          `200: ${why}; this is not an answer of the Targa API (is baseUrl right?)`,
+        );
+        expect(error.status).toBe(200);
+        expect(error.code).toBeNull();
+        expect(error.requestId).toBe("req_7");
+        expect(mock.requests).toHaveLength(1);
+      }
     },
   );
+
+  it("reads a +json answer", async () => {
+    const mock = new Mock(raw(200, '{"period":"p"}', { "content-type": "x/y+json" }));
+    expect((await mock.client().usage()).period).toBe("p");
+    const empty = new Mock(raw(200, "{}", { "content-type": "" }));
+    await expect(empty.client().usage()).rejects.toBeInstanceOf(UnexpectedResponseError);
+    const none = new Mock(raw(200, null));
+    await expect(none.client().usage()).rejects.toThrow(/not JSON \(content type none\)/);
+  });
 });
 
 const UNREACHABLE = [
@@ -313,7 +359,7 @@ describe("when Targa cannot be reached", () => {
   });
 
   it("wait_ms extends the timeout by as much", async () => {
-    const answer = () => new Response(JSON.stringify(VERDICT));
+    const answer = () => jsonResponse(VERDICT);
     const waited = await new Mock(slow(60, answer))
       .client({ timeoutMs: 10, maxRetries: 0, onUnreachable: "raise" })
       .check({ ...EVENT, wait_ms: 2000 });
@@ -328,7 +374,7 @@ describe("when Targa cannot be reached", () => {
   });
 
   it.each([
-    ["invalid_request", 400, APIError],
+    ["invalid_request", 400, BadRequestError],
     ["unauthorized", 401, AuthenticationError],
     ["allowance_exhausted", 429, AllowanceExhaustedError],
     ["rate_limited", 429, RateLimitedError],
@@ -350,16 +396,19 @@ describe("when Targa cannot be reached", () => {
 
 describe("errors", () => {
   it.each([
-    ["invalid_request", 400, APIError],
-    ["time_out_of_range", 400, APIError],
+    ["invalid_request", 400, BadRequestError],
+    ["time_out_of_range", 400, BadRequestError],
     ["unauthorized", 401, AuthenticationError],
     ["payment_required", 402, PaymentRequiredError],
     ["spend_limit_reached", 402, SpendLimitReachedError],
     ["forbidden", 403, PermissionDeniedError],
     ["level_required", 403, PermissionDeniedError],
     ["not_found", 404, NotFoundError],
-    ["idempotency_conflict", 409, APIError],
-    ["text_too_long", 413, APIError],
+    ["idempotency_conflict", 409, ConflictError],
+    ["idempotency_in_progress", 409, IdempotencyInProgressError],
+    ["text_too_long", 413, PayloadTooLargeError],
+    ["batch_too_large", 413, PayloadTooLargeError],
+    ["body_too_large", 413, PayloadTooLargeError],
     ["rate_limited", 429, RateLimitedError],
     ["allowance_exhausted", 429, AllowanceExhaustedError],
     ["internal", 500, ServerError],
@@ -394,9 +443,12 @@ describe("errors", () => {
   });
 
   it.each([
+    [400, BadRequestError],
     [401, AuthenticationError],
     [403, PermissionDeniedError],
     [404, NotFoundError],
+    [409, ConflictError],
+    [413, PayloadTooLargeError],
     [418, APIError],
   ] as const)("a %i without a problem body is typed by status", async (status, type) => {
     const mock = new Mock(raw(status, "nope", { "Targa-Request-Id": "req_h" }));
@@ -417,7 +469,7 @@ describe("errors", () => {
   it("a problem with fields of the wrong shape does not break", async () => {
     const mock = new Mock(reply(400, { code: 7, title: ["x"], detail: null }));
     const error = (await rejection(mock.client().usage())) as APIError;
-    expect(error.constructor).toBe(APIError);
+    expect(error.constructor).toBe(BadRequestError);
     expect(error.code).toBeNull();
     expect(error.title).toBeNull();
     expect(error.requestId).toBeNull();
@@ -450,11 +502,11 @@ describe("retries", () => {
     }
   });
 
-  it("honour Retry-After, capped", async () => {
+  it("honour Retry-After in full up to the cap", async () => {
     const mock = new Mock(
       fail("rate_limited", 429, { "Retry-After": "3" }),
       fail("unavailable", 503, { "Retry-After": "0.5" }),
-      fail("unavailable", 503, { "Retry-After": "3600" }),
+      fail("unavailable", 503, { "Retry-After": "30" }),
       fail("unavailable", 503, { "Retry-After": "-4" }),
       fail("unavailable", 503, { "Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT" }),
       reply(200, { period: "2027-02" }),
@@ -465,6 +517,45 @@ describe("retries", () => {
     // A date is not read; backoff is used instead.
     expect(mock.delays[4]).toBeGreaterThanOrEqual(1000);
     expect(mock.delays[4]).toBeLessThanOrEqual(4000);
+  });
+
+  it.each([
+    [429, "rate_limited"],
+    [503, "unavailable"],
+  ] as const)("fail at once on a %i whose Retry-After is longer than the cap", async (status, code) => {
+    let mock = new Mock(fail(code, status, { "Retry-After": "120" }), reply(200, { period: "p" }));
+    const error = (await rejection(mock.client().usage())) as APIError;
+    expect(error.code).toBe(code);
+    expect(error.retryAfter).toBe(120);
+    expect(error.message).toContain(
+      "not tried again: Retry-After is 120 s, longer than maxRetryAfterMs (30000 ms)",
+    );
+    expect(mock.requests).toHaveLength(1);
+    expect(mock.delays).toEqual([]);
+
+    mock = new Mock(fail(code, status, { "Retry-After": "120" }), reply(200, { period: "p" }));
+    expect((await mock.client({ maxRetryAfterMs: 300_000 }).usage()).period).toBe("p");
+    expect(mock.delays).toEqual([120_000]);
+  });
+
+  it("a long Retry-After on check still fails open", async () => {
+    const mock = new Mock(fail("unavailable", 503, { "Retry-After": "600" }));
+    const verdict = await mock.client().check(EVENT);
+    expect(verdict.degraded).toBe("unreachable");
+    expect(mock.requests).toHaveLength(1);
+  });
+
+  it("try idempotency_in_progress again like a 503", async () => {
+    const mock = new Mock(
+      fail("idempotency_in_progress", 409, { "Retry-After": "1" }),
+      reply(200, { url: "https://example.com/hook", secret: "whsec_abc" }),
+    );
+    const config = await mock
+      .client()
+      .webhook.set("https://example.com/hook", { idempotencyKey: "k-1" });
+    expect(config.secret).toBe("whsec_abc");
+    expect(mock.delays).toEqual([1000]);
+    expect(mock.requests.map((r) => r.headers["idempotency-key"])).toEqual(["k-1", "k-1"]);
   });
 
   it("try rate_limited again, then reject", async () => {
@@ -529,8 +620,72 @@ describe("idempotency", () => {
     expect(mock.last.headers["idempotency-key"]).not.toBe(keys[0]);
   });
 
+  it("may be chosen by the caller", async () => {
+    const mock = new Mock(reply(204));
+    const targa = mock.client();
+    await targa.feedback({ verdict_id: "vd_1", kind: "wrong" }, { idempotencyKey: "fb-1" });
+    await targa.undo("cs_1", undefined, { idempotencyKey: "fb-2" });
+    await targa.spaces.delete("s1", { idempotencyKey: "sp-1" });
+    await targa.actors.delete("a1", { idempotencyKey: "ac-1" });
+    await targa.events.delete("e1", "s1", { idempotencyKey: "ev-1" });
+    await targa.policies.delete("p", { idempotencyKey: "po-1" });
+    await targa.lists.remove("blocked_actors", "a1", { idempotencyKey: "li-1" });
+    await targa.webhook.delete({ idempotencyKey: "wh-1" });
+    mock.answers = [reply(200, { url: "u", value: "v", name: "n", space_id: "s" })];
+    await targa.spaces.set("s1", {}, { idempotencyKey: "sp-2" });
+    await targa.policies.set("p", {}, { idempotencyKey: "po-2" });
+    await targa.lists.add("blocked_actors", "a1", undefined, { idempotencyKey: "li-2" });
+    await targa.webhook.set("https://example.com/hook", { idempotencyKey: "wh-2" });
+    expect(mock.requests.map((r) => r.headers["idempotency-key"])).toEqual([
+      "fb-1",
+      "fb-2",
+      "sp-1",
+      "ac-1",
+      "ev-1",
+      "po-1",
+      "li-1",
+      "wh-1",
+      "sp-2",
+      "po-2",
+      "li-2",
+      "wh-2",
+    ]);
+    for (const bad of ["", "k".repeat(256)]) {
+      await expect(targa.spaces.delete("s1", { idempotencyKey: bad })).rejects.toThrow(
+        /idempotencyKey/,
+      );
+    }
+    expect(mock.requests).toHaveLength(12);
+  });
+
+  it("lets a lost answer to webhook.set be replayed with the same key", async () => {
+    const mock = new Mock(new TypeError("fetch failed"));
+    const targa = mock.client();
+    await expect(
+      targa.webhook.set("https://example.com/hook", { idempotencyKey: "hook-1" }),
+    ).rejects.toBeInstanceOf(APIConnectionError);
+    mock.answers = [
+      reply(200, { url: "https://example.com/hook", secret: "whsec_abc" }, { "Targa-Replayed": "true" }),
+    ];
+    const config = await targa.webhook.set("https://example.com/hook", { idempotencyKey: "hook-1" });
+    expect(config.secret).toBe("whsec_abc");
+    expect(config.meta.replayed).toBe(true);
+    expect(new Set(mock.requests.map((r) => r.headers["idempotency-key"]))).toEqual(
+      new Set(["hook-1"]),
+    );
+  });
+
   it("is sent on PUT, DELETE and feedback only", async () => {
-    const mock = new Mock(reply(200, {}));
+    const mock = new Mock(
+      reply(200, {
+        ...VERDICT,
+        results: [],
+        verdicts: [],
+        url: "u",
+        queued: 0,
+        status: "ok",
+      }),
+    );
     const targa = mock.client();
     const withKey: Array<() => Promise<unknown>> = [
       () => targa.feedback({ verdict_id: "vd_1", kind: "wrong" }),
@@ -547,6 +702,7 @@ describe("idempotency", () => {
       [() => targa.verdicts(), "GET /v1/verdicts?limit=100"],
       [() => targa.webhook.rotate(), "POST /v1/webhook/rotate"],
       [() => targa.webhook.replay("c"), "POST /v1/webhook/replay"],
+      [() => targa.health(), "GET /v1/health"],
     ];
     for (const [call, target] of without) {
       await call();
@@ -592,11 +748,86 @@ describe("batch and later verdicts", () => {
     expect(batch.meta.requestId).toBe("req_b");
   });
 
-  it("batch takes backfill mode, any iterable, and an answer without results", async () => {
-    const mock = new Mock(reply(200, {}));
+  it("batch takes backfill mode and any iterable, and wants results", async () => {
+    const mock = new Mock(reply(200, { results: [] }));
     const batch = await mock.client().batch(new Set([EVENT]), "backfill");
     expect((mock.last.body as { mode: string }).mode).toBe("backfill");
     expect(batch.results).toEqual([]);
+
+    const error = await rejection(new Mock(reply(200, {})).client().batch([EVENT]));
+    expect(error).toBeInstanceOf(UnexpectedResponseError);
+    expect((error as Error).message).toContain("has no results");
+  });
+
+  it("batch gets a timeout that fits the server, and is not sent again after one", async () => {
+    vi.useFakeTimers();
+    let aborted = 0;
+    const hang = (_url: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        (init.signal as AbortSignal).addEventListener("abort", () => {
+          aborted += 1;
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    let mock = new Mock(hang);
+    let pending = rejection(mock.client().batch([EVENT]));
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(aborted).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    const error = (await pending) as Error;
+    expect(error).toBeInstanceOf(APITimeoutError);
+    expect(error.message).toBe("no answer within 60000 ms");
+    expect(mock.requests).toHaveLength(1);
+
+    mock = new Mock(hang);
+    pending = rejection(mock.client({ timeoutMs: 90_000 }).batch([EVENT]));
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(((await pending) as Error).message).toBe("no answer within 90000 ms");
+
+    mock = new Mock(hang);
+    pending = rejection(mock.client().batch([EVENT], "judge", { timeoutMs: 5, maxRetries: 3 }));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(((await pending) as Error).message).toBe("no answer within 5 ms");
+    expect(mock.requests).toHaveLength(1);
+    vi.useRealTimers();
+
+    // Refused before it started: tried again.
+    mock = new Mock(
+      fail("unavailable", 503, { "Retry-After": "1" }),
+      new TypeError("fetch failed"),
+      reply(200, { results: [] }),
+    );
+    expect((await mock.client().batch([EVENT])).results).toEqual([]);
+    expect(mock.requests).toHaveLength(3);
+  });
+
+  it("every call takes its own timeout and retries", async () => {
+    const mock = new Mock(slow(50, () => jsonResponse(VERDICT)));
+    const targa = mock.client({ onUnreachable: "raise" });
+    const error = (await rejection(targa.check(EVENT, { timeoutMs: 5, maxRetries: 0 }))) as Error;
+    expect(error).toBeInstanceOf(APITimeoutError);
+    expect(error.message).toBe("no answer within 5 ms");
+    expect(mock.requests).toHaveLength(1);
+    expect((await targa.check(EVENT, { timeoutMs: 1000 })).id).toBe("vd_1");
+    mock.answers = [fail("unavailable", 503)];
+    await expect(targa.usage(undefined, { maxRetries: 4 })).rejects.toBeInstanceOf(ServerError);
+    expect(mock.requests).toHaveLength(7);
+    await expect(targa.usage(undefined, { timeoutMs: 0 })).rejects.toThrow(
+      /timeoutMs must be more than 0/,
+    );
+    await expect(targa.usage(undefined, { maxRetries: -1 })).rejects.toThrow(/maxRetries/);
+  });
+
+  it("check calls onFailOpen each time it fails open", async () => {
+    const seen: Array<[unknown, unknown]> = [];
+    const mock = new Mock(fail("unavailable", 503));
+    const verdict = await mock
+      .client({ onFailOpen: (error, event) => seen.push([error, event.id]) })
+      .check(EVENT);
+    expect(verdict.degraded).toBe("unreachable");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.[0]).toBeInstanceOf(ServerError);
+    expect(seen[0]?.[1]).toBe("e1");
   });
 
   it("verdicts reads one page", async () => {
@@ -637,10 +868,56 @@ describe("batch and later verdicts", () => {
     ]);
   });
 
-  it("an empty page without fields ends the iteration", async () => {
-    const mock = new Mock(reply(200, {}));
-    expect(await collect(mock.client().iterVerdicts())).toEqual([]);
+  it("an empty last page ends the iteration and keeps the cursor", async () => {
+    const mock = new Mock(reply(200, { verdicts: [], next_cursor: "c5", has_more: false }));
+    const pager = mock.client().iterVerdicts();
+    expect(pager.cursor).toBeNull();
+    expect(await collect(pager)).toEqual([]);
     expect(mock.last.target).toBe("GET /v1/verdicts?limit=100");
+    expect(pager.cursor).toBe("c5");
+  });
+
+  it("a page without verdicts is not Targa", async () => {
+    const error = await rejection(new Mock(reply(200, {})).client().verdicts());
+    expect(error).toBeInstanceOf(UnexpectedResponseError);
+  });
+
+  it("a page with more but no cursor ends the iteration", async () => {
+    const mock = new Mock(reply(200, { verdicts: [VERDICT], has_more: true }));
+    const pager = mock.client().iterVerdicts({ cursor: "c0" });
+    expect((await collect(pager)).map((v) => v.id)).toEqual(["vd_1"]);
+    expect(mock.requests).toHaveLength(1);
+    expect(pager.cursor).toBe("c0");
+  });
+
+  it("the pager cursor resumes where the caller stopped", async () => {
+    const mock = new Mock(
+      reply(200, {
+        verdicts: [
+          { ...VERDICT, id: "v1" },
+          { ...VERDICT, id: "v2" },
+        ],
+        next_cursor: "c1",
+        has_more: true,
+      }),
+      reply(200, { verdicts: [{ ...VERDICT, id: "v3" }], next_cursor: "c2", has_more: false }),
+    );
+    const targa = mock.client();
+    const pager = targa.iterVerdicts({ cursor: "c0", maxRetries: 0 });
+    expect((await pager.next()).value?.id).toBe("v1");
+    expect(pager.cursor).toBe("c0");
+    expect((await pager.next()).value?.id).toBe("v2");
+    expect(pager.cursor).toBe("c0");
+    expect((await pager.next()).value?.id).toBe("v3");
+    expect(pager.cursor).toBe("c1");
+    expect((await pager.next()).done).toBe(true);
+    expect(pager.cursor).toBe("c2");
+    expect(pager[Symbol.asyncIterator]()).toBe(pager);
+
+    mock.answers = [reply(200, { verdicts: [], next_cursor: "c2", has_more: false })];
+    const again = targa.iterVerdicts({ cursor: pager.cursor });
+    expect(await collect(again)).toEqual([]);
+    expect(mock.last.target).toBe("GET /v1/verdicts?cursor=c2&limit=100");
   });
 });
 
@@ -735,8 +1012,64 @@ describe("spaces, actors and events", () => {
   });
 
   it("export of nothing yields nothing", async () => {
-    expect(await collect(new Mock(raw(200, null)).client().spaces.export("s1"))).toEqual([]);
-    expect(await collect(new Mock(raw(200, "")).client().spaces.export("s1"))).toEqual([]);
+    expect(await collect(new Mock(raw(200, null, NDJSON)).client().spaces.export("s1"))).toEqual(
+      [],
+    );
+    expect(await collect(new Mock(raw(200, "", NDJSON)).client().spaces.export("s1"))).toEqual([]);
+  });
+
+  it("export of something that is not NDJSON is not Targa", async () => {
+    let error = await rejection(
+      collect(new Mock(raw(200, "<html>", { "content-type": "text/html" })).client().spaces.export("s1")),
+    );
+    expect(error).toBeInstanceOf(UnexpectedResponseError);
+    expect((error as Error).message).toContain("not NDJSON (content type text/html)");
+    error = await rejection(
+      collect(new Mock(raw(200, null, { "content-type": "" })).client().spaces.export("s1")),
+    );
+    expect((error as Error).message).toContain("content type none");
+    error = await rejection(
+      collect(new Mock(raw(200, '{"id":"e1"}\n[1]\n', NDJSON)).client().spaces.export("s1")),
+    );
+    expect((error as Error).message).toContain("a line of the export is not a JSON object");
+    const rows = await collect(
+      new Mock(raw(200, '{"id":"e1"}', { "content-type": "application/json" }))
+        .client()
+        .spaces.export("s1"),
+    );
+    expect(rows).toEqual([{ id: "e1" }]);
+  });
+
+  it("export rejects with a timeout when the stream stalls", async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"id":"e1"}\n'));
+      },
+    });
+    const fetchStalled = (_url: string, init: RequestInit) => {
+      // A real fetch errors the body stream when the call is aborted.
+      const reader = body.getReader();
+      const signal = init.signal as AbortSignal;
+      const aborted = new Promise<never>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const { done, value } = await Promise.race([reader.read(), aborted]);
+          if (done) controller.close();
+          else controller.enqueue(value);
+        },
+      });
+      return Promise.resolve(new Response(stream, { status: 200, headers: NDJSON }));
+    };
+    const mock = new Mock(fetchStalled);
+    const rows = mock.client().spaces.export("s1", { timeoutMs: 30, maxRetries: 0 });
+    expect((await rows.next()).value?.id).toBe("e1");
+    const started = Date.now();
+    const error = (await rejection(rows.next())) as Error;
+    expect(error).toBeInstanceOf(APITimeoutError);
+    expect(error.message).toBe("the export stalled: nothing for 30 ms");
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   it("export rejects on an error answer and when the stream is cut off", async () => {
@@ -755,7 +1088,7 @@ describe("spaces, actors and events", () => {
     const seen: string[] = [];
     const error = (await rejection(
       (async () => {
-        for await (const row of new Mock(raw(200, body)).client().spaces.export("s1")) {
+        for await (const row of new Mock(raw(200, body, NDJSON)).client().spaces.export("s1")) {
           seen.push(row.id);
         }
       })(),
@@ -776,7 +1109,7 @@ describe("spaces, actors and events", () => {
         cancelled += 1;
       },
     });
-    for await (const row of new Mock(raw(200, body)).client().spaces.export("s1")) {
+    for await (const row of new Mock(raw(200, body, NDJSON)).client().spaces.export("s1")) {
       expect(row.id).toBe("e1");
       break;
     }
@@ -784,7 +1117,7 @@ describe("spaces, actors and events", () => {
   });
 
   it("export is retried before the stream starts", async () => {
-    const mock = new Mock(fail("unavailable", 503), raw(200, '{"id":"e1"}\n'));
+    const mock = new Mock(fail("unavailable", 503), raw(200, '{"id":"e1"}\n', NDJSON));
     expect(await collect(mock.client().spaces.export("s1"))).toEqual([{ id: "e1" }]);
     expect(mock.requests).toHaveLength(2);
   });
@@ -813,7 +1146,7 @@ describe("policies and lists", () => {
     expect(mock.last.body).toEqual({ strictness: "strict" });
     expect(policy.settings.strictness).toBe("strict");
 
-    mock.answers = [reply(200, {})];
+    mock.answers = [reply(200, { policies: [] })];
     expect(await targa.policies.list()).toEqual([]);
   });
 
@@ -822,7 +1155,9 @@ describe("policies and lists", () => {
       reply(200, { entries: [{ value: "a1", note: "n" }], next_cursor: "c1" }),
       reply(200, { entries: [{ value: "a2" }], next_cursor: null }),
     );
-    const entries = await collect(mock.client().lists.list("trusted_actors", { limit: 1 }));
+    const pager = mock.client().lists.list("trusted_actors", { limit: 1 });
+    const entries = await collect(pager);
+    expect(pager.cursor).toBeNull();
     expect(entries).toEqual([{ value: "a1", note: "n" }, { value: "a2" }]);
     expect(entries[0]?.meta.status).toBe(200);
     expect(mock.requests.map((request) => request.target)).toEqual([
@@ -830,9 +1165,26 @@ describe("policies and lists", () => {
       "GET /v1/lists/trusted_actors?cursor=c1&limit=1",
     ]);
 
-    mock = new Mock(reply(200, {}));
+    mock = new Mock(reply(200, { entries: [], next_cursor: null }));
     expect(await collect(mock.client().lists.list("blocked_actors"))).toEqual([]);
     expect(mock.last.target).toBe("GET /v1/lists/blocked_actors");
+
+    const error = await rejection(collect(new Mock(reply(200, {})).client().lists.list("blocked_actors")));
+    expect(error).toBeInstanceOf(UnexpectedResponseError);
+  });
+
+  it("lists.list takes a cursor and says where it stopped", async () => {
+    const mock = new Mock(
+      reply(200, { entries: [{ value: "a3" }, { value: "a4" }], next_cursor: "c4" }),
+    );
+    const pager = mock.client().lists.list("trusted_actors", { cursor: "c2", maxRetries: 0 });
+    expect((await pager.next()).value?.value).toBe("a3");
+    expect(pager.cursor).toBe("c2");
+    expect((await pager.next()).value?.value).toBe("a4");
+    expect(mock.last.target).toBe("GET /v1/lists/trusted_actors?cursor=c2");
+    mock.answers = [reply(200, { entries: [], next_cursor: "" })];
+    expect((await pager.next()).done).toBe(true);
+    expect(pager.cursor).toBeNull();
   });
 
   it("lists.add", async () => {
@@ -873,11 +1225,69 @@ describe("usage and webhook", () => {
     expect(mock.last.rawBody).toBeUndefined();
     expect(config.url).toBe("https://example.com/hook");
 
-    mock.answers = [reply(202)];
-    const meta = await targa.webhook.replay("c9");
+    mock.answers = [reply(200, { url: "https://example.com/new", secret: null })];
+    config = await targa.webhook.set("https://example.com/new");
+    expect(config.secret).toBeNull();
+
+    mock.answers = [reply(202, { queued: 3 }, { "Targa-Request-Id": "req_r" })];
+    const queued = await targa.webhook.replay("c9");
     expect(mock.last.target).toBe("POST /v1/webhook/replay");
     expect(mock.last.body).toEqual({ cursor: "c9" });
-    expect(meta.status).toBe(202);
+    expect(queued.queued).toBe(3);
+    expect(queued.meta.status).toBe(202);
+    expect(queued.meta.requestId).toBe("req_r");
+
+    for (const cursor of [undefined, null]) {
+      await targa.webhook.replay(cursor);
+      expect(mock.last.rawBody).toBeUndefined();
+      expect(mock.last.headers).not.toHaveProperty("content-type");
+    }
+  });
+
+  it.each([
+    ["unavailable", fail("unavailable", 503)],
+    ["internal", fail("internal", 500)],
+    ["a gateway page", raw(502, "bad gateway")],
+    ["a network error", new TypeError("fetch failed")],
+  ] as const)("rotate and replay are never tried again after %s", async (_name, answer) => {
+    for (const call of ["rotate", "replay"] as const) {
+      const mock = new Mock(answer, reply(200, { url: "u", secret: "whsec_2", queued: 1 }));
+      await expect(mock.client().webhook[call]()).rejects.toBeInstanceOf(TargaError);
+      expect(mock.requests).toHaveLength(1);
+      expect(mock.last.headers).not.toHaveProperty("idempotency-key");
+    }
+  });
+
+  it("rotate and replay are tried again after rate_limited", async () => {
+    for (const call of ["rotate", "replay"] as const) {
+      const mock = new Mock(
+        fail("rate_limited", 429, { "Retry-After": "1" }),
+        raw(429, "slow down"),
+        reply(200, { url: "u", secret: "whsec_2", queued: 1 }),
+      );
+      await mock.client().webhook[call]();
+      expect(mock.requests).toHaveLength(3);
+    }
+  });
+
+  it("a rotate that timed out is not tried again", async () => {
+    const mock = new Mock(slow(50, () => jsonResponse({ url: "u", secret: "s" })));
+    const error = await rejection(mock.client().webhook.rotate({ timeoutMs: 5 }));
+    expect(error).toBeInstanceOf(APITimeoutError);
+    expect(mock.requests).toHaveLength(1);
+  });
+
+  it("health", async () => {
+    const mock = new Mock(
+      reply(200, { status: "ok", ruleset: "2027.02.1" }, { "Targa-Ruleset": "2027.02.1" }),
+    );
+    const health = await mock.client().health();
+    expect(mock.last.target).toBe("GET /v1/health");
+    expect(health).toEqual({ status: "ok", ruleset: "2027.02.1" });
+    expect(health.meta.ruleset).toBe("2027.02.1");
+    await expect(new Mock(raw(200, "<html>")).client().health()).rejects.toBeInstanceOf(
+      UnexpectedResponseError,
+    );
   });
 });
 

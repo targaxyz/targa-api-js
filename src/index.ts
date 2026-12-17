@@ -1,13 +1,19 @@
 export {
   Actors,
+  BATCH_TIMEOUT_MS,
   DEFAULT_BASE_URL,
   Events,
+  ListPager,
   Lists,
+  MAX_RETRY_AFTER_MS,
   Policies,
   Spaces,
   Targa,
+  VerdictPager,
   Webhook,
   type FetchLike,
+  type IdempotentOptions,
+  type RequestOptions,
   type TargaOptions,
 } from "./client";
 export {
@@ -16,13 +22,18 @@ export {
   APIError,
   APITimeoutError,
   AuthenticationError,
+  BadRequestError,
+  ConflictError,
+  IdempotencyInProgressError,
   NotFoundError,
+  PayloadTooLargeError,
   PaymentRequiredError,
   PermissionDeniedError,
   RateLimitedError,
   ServerError,
   SpendLimitReachedError,
   TargaError,
+  UnexpectedResponseError,
   WebhookVerificationError,
 } from "./errors";
 export type * from "./types";

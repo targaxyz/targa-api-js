@@ -65,6 +65,16 @@ export function reply(status = 200, body?: unknown, headers: Record<string, stri
     });
 }
 
+export const NDJSON = { "content-type": "application/x-ndjson" };
+
+/** A JSON `Response`, as the API sends it. */
+export function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
 /** An answer with a body that is not JSON. */
 export function raw(
   status: number,

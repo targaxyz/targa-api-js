@@ -83,8 +83,25 @@ export class AllowanceExhaustedError extends APIError {}
 export class SpendLimitReachedError extends APIError {}
 /** `payment_required`: no credit left. */
 export class PaymentRequiredError extends APIError {}
+/** 400: `invalid_request` or `time_out_of_range`. Fix the request; never retried. */
+export class BadRequestError extends APIError {}
+/** 409: `idempotency_conflict`, the idempotency key was used with a different request. */
+export class ConflictError extends APIError {}
+/**
+ * 409 `idempotency_in_progress`: a call with the same idempotency key is still
+ * running. Retried like a 503, after `Retry-After`.
+ */
+export class IdempotencyInProgressError extends ConflictError {}
+/** 413: `text_too_long`, `batch_too_large` or `body_too_large`. */
+export class PayloadTooLargeError extends APIError {}
 /** A 5xx answer. Safe to retry. */
 export class ServerError extends APIError {}
+/**
+ * The answer is not one the Targa API gives: not JSON, or not the shape the
+ * call returns. Usually a wrong `baseUrl`. Never retried, and `check` never
+ * fails open on it.
+ */
+export class UnexpectedResponseError extends APIError {}
 
 type ErrorClass = new (message: string, fields: APIErrorFields) => APIError;
 
@@ -97,12 +114,22 @@ const BY_CODE = new Map<string | null, ErrorClass>([
   ["allowance_exhausted", AllowanceExhaustedError],
   ["spend_limit_reached", SpendLimitReachedError],
   ["payment_required", PaymentRequiredError],
+  ["invalid_request", BadRequestError],
+  ["time_out_of_range", BadRequestError],
+  ["idempotency_conflict", ConflictError],
+  ["idempotency_in_progress", IdempotencyInProgressError],
+  ["text_too_long", PayloadTooLargeError],
+  ["batch_too_large", PayloadTooLargeError],
+  ["body_too_large", PayloadTooLargeError],
 ]);
 
 const BY_STATUS = new Map<number, ErrorClass>([
+  [400, BadRequestError],
   [401, AuthenticationError],
   [403, PermissionDeniedError],
   [404, NotFoundError],
+  [409, ConflictError],
+  [413, PayloadTooLargeError],
 ]);
 
 function text(value: unknown): string | null {
