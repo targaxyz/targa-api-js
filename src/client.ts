@@ -289,8 +289,23 @@ function positive(name: string, value: number): number {
 }
 
 function retries(value: number): number {
-  if (value < 0) throw new TypeError("maxRetries must not be negative");
+  // A NaN or a fraction (say, read from the environment) would retry for ever.
+  if (!Number.isInteger(value) || value < 0) {
+    throw new TypeError("maxRetries must be a whole number, not negative");
+  }
   return value;
+}
+
+function notNegative(name: string, value: number): number {
+  if (!(value >= 0 && value < Number.POSITIVE_INFINITY)) {
+    throw new TypeError(`${name} must be a number of milliseconds, not negative`);
+  }
+  return value;
+}
+
+/** An idempotency key goes in a header: 1 to 255 printable ASCII characters. */
+function goodKey(key: string): boolean {
+  return key.length > 0 && key.length <= 255 && /^[\x20-\x7e]+$/.test(key);
 }
 
 function notTarga(answer: { status: number; meta: ResponseMeta }, why: string) {
@@ -362,7 +377,10 @@ export class Targa {
     this.baseUrl = checkBaseUrl(options.baseUrl ?? DEFAULT_BASE_URL);
     this.timeoutMs = positive("timeoutMs", options.timeoutMs ?? 2000);
     this.maxRetries = maxRetries;
-    this.maxRetryAfterMs = Math.max(options.maxRetryAfterMs ?? MAX_RETRY_AFTER_MS, 0);
+    this.maxRetryAfterMs = notNegative(
+      "maxRetryAfterMs",
+      options.maxRetryAfterMs ?? MAX_RETRY_AFTER_MS,
+    );
     this.onUnreachable = onUnreachable;
     this.onFailOpen = options.onFailOpen;
     this.ruleset = options.ruleset;
@@ -383,8 +401,8 @@ export class Targa {
     extra: { defaultTimeoutMs?: number; extraTimeoutMs?: number; retry?: RetryRule } = {},
   ): Call {
     const key = options.idempotencyKey;
-    if (key !== undefined && !(key.length > 0 && key.length <= 255)) {
-      throw new TypeError("idempotencyKey must be 1 to 255 characters");
+    if (key !== undefined && !goodKey(key)) {
+      throw new TypeError("idempotencyKey must be 1 to 255 printable ASCII characters");
     }
     const base = options.timeoutMs ?? extra.defaultTimeoutMs ?? this.timeoutMs;
     return {
@@ -460,9 +478,10 @@ export class Targa {
   async json<T extends object>(
     method: string,
     path: string,
-    options: SendOptions,
+    options: SendOptions & { required: string[] },
   ): Promise<WithMeta<T>> {
-    return decode<T>(await this.send(method, path, options), options.required ?? []);
+    // Every JSON answer names a field it must have: a wrong baseUrl never passes.
+    return decode<T>(await this.send(method, path, options), options.required);
   }
 
   /** A call that answers with no body. @internal */
@@ -570,7 +589,11 @@ export class Targa {
 
   /** A month of use; `period` is `YYYY-MM` (`GET /v1/usage`). */
   async usage(period?: string, options: RequestOptions = {}): Promise<WithMeta<Usage>> {
-    return this.json<Usage>("GET", "/v1/usage", { query: { period }, call: this.call(options) });
+    return this.json<Usage>("GET", "/v1/usage", {
+      query: { period },
+      call: this.call(options),
+      required: ["period"],
+    });
   }
 
   /** Whether the API is up, and the ruleset in force (`GET /v1/health`). */
@@ -713,6 +736,7 @@ export class Spaces {
     return this.#client.json<SettingsView>("PUT", `/v1/spaces/${seg(id)}`, {
       body: config,
       call: this.#client.call(options),
+      required: ["space_id"],
     });
   }
 
@@ -720,6 +744,7 @@ export class Spaces {
   async settings(id: string, options: RequestOptions = {}): Promise<WithMeta<SettingsView>> {
     return this.#client.json<SettingsView>("GET", `/v1/spaces/${seg(id)}/settings`, {
       call: this.#client.call(options),
+      required: ["space_id"],
     });
   }
 
@@ -849,6 +874,7 @@ export class Policies {
     return this.#client.json<Policy>("PUT", `/v1/policies/${seg(name)}`, {
       body: settings,
       call: this.#client.call(options),
+      required: ["name"],
     });
   }
 
@@ -889,6 +915,7 @@ export class Lists {
     return this.#client.json<ListEntry>("PUT", `/v1/lists/${seg(kind)}/${seg(value)}`, {
       body: { note },
       call: this.#client.call(options),
+      required: ["value"],
     });
   }
 

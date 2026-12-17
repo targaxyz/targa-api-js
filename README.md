@@ -85,7 +85,7 @@ Calls are tried again after a timeout, a network error, `rate_limited`,
 with the wait in `error.retryAfter`.
 
 Each `PUT`, `DELETE` and `feedback` call carries an `Idempotency-Key`, the same on every retry.
-Pass `{ idempotencyKey }` to choose it yourself and keep it: if every try fails, call again with
+Pass `{ idempotencyKey }` (1 to 255 printable ASCII characters) to choose it yourself and keep it: if every try fails, call again with
 the same key and the server replays the saved answer. This matters for `webhook.set`, whose
 secret is shown only in the answer that created the webhook.
 

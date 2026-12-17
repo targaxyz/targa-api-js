@@ -77,6 +77,18 @@ describe("construction", () => {
     expect(() => new Targa(KEY, { onUnreachable: "maybe" as "allow" })).toThrow(/onUnreachable/);
     expect(() => new Targa(KEY, { maxRetries: -1 })).toThrow(/maxRetries/);
     expect(() => new Targa(KEY, { timeoutMs: 0 })).toThrow(/timeoutMs must be more than 0/);
+    // A NaN or a fraction, say read from the environment, must not retry for ever.
+    for (const bad of [Number.NaN, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(() => new Targa(KEY, { maxRetries: bad })).toThrow(
+        /maxRetries must be a whole number/,
+      );
+    }
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new Targa(KEY, { maxRetryAfterMs: bad })).toThrow(
+        /maxRetryAfterMs must be a number of milliseconds/,
+      );
+    }
+    expect(new Targa(KEY, { maxRetryAfterMs: 0 }).maxRetryAfterMs).toBe(0);
   });
 
   it.each(["api.targa.dev", "ftp://api.targa.dev", "https://", "", "https://x.test/?a=1", "https://x.test/#h"])(
@@ -279,6 +291,22 @@ describe("check", () => {
       }
     },
   );
+
+  it.each([
+    ["period", (t: Targa) => t.usage()],
+    ["space_id", (t: Targa) => t.spaces.set("s1", {})],
+    ["space_id", (t: Targa) => t.spaces.settings("s1")],
+    ["name", (t: Targa) => t.policies.set("p", {})],
+    ["value", (t: Targa) => t.lists.add("blocked_actors", "a1")],
+  ])("needs %s, so any JSON object is not enough", async (field, call) => {
+    // Another JSON API behind a wrong baseUrl answers {"ok": true}: not Targa.
+    const mock = new Mock(reply(200, { ok: true }));
+    await expect(call(mock.client())).rejects.toThrow(`the answer has no ${field}`);
+    await expect(call(new Mock(reply(200, { ok: true })).client())).rejects.toBeInstanceOf(
+      UnexpectedResponseError,
+    );
+    expect(mock.requests).toHaveLength(1);
+  });
 
   it("reads a +json answer", async () => {
     const mock = new Mock(raw(200, '{"period":"p"}', { "content-type": "x/y+json" }));
@@ -594,7 +622,7 @@ describe("retries", () => {
   });
 
   it("wait on a real timer by default", async () => {
-    const mock = new Mock(fail("unavailable", 503, { "Retry-After": "0.02" }), reply(200, {}));
+    const mock = new Mock(fail("unavailable", 503, { "Retry-After": "0.02" }), reply(200, { period: "p" }));
     const started = Date.now();
     await new Targa(KEY, { fetch: mock.fetch }).usage();
     expect(mock.requests).toHaveLength(2);
@@ -650,7 +678,8 @@ describe("idempotency", () => {
       "li-2",
       "wh-2",
     ]);
-    for (const bad of ["", "k".repeat(256)]) {
+    // A key goes in a header: anything but printable ASCII would fail on the wire.
+    for (const bad of ["", "k".repeat(256), "clé-1", "k\n1", "k\t1"]) {
       await expect(targa.spaces.delete("s1", { idempotencyKey: bad })).rejects.toThrow(
         /idempotencyKey/,
       );
