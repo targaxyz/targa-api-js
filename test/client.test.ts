@@ -9,6 +9,8 @@ import {
   BadRequestError,
   ConflictError,
   DEFAULT_BASE_URL,
+  EventIdConflictError,
+  EventInProgressError,
   IdempotencyInProgressError,
   NotFoundError,
   PayloadTooLargeError,
@@ -16,9 +18,12 @@ import {
   PermissionDeniedError,
   RateLimitedError,
   ServerError,
-  SpendLimitReachedError,
+  SPACE_DELETE_TIMEOUT_MS,
+  SpaceDeletedError,
+  SpaceDeletingError,
   Targa,
   TargaError,
+  TierRequiredError,
   UnexpectedResponseError,
   VERSION,
   type EventInput,
@@ -54,6 +59,7 @@ describe("construction", () => {
     expect(targa.timeoutMs).toBe(2000);
     expect(targa.maxRetries).toBe(2);
     expect(targa.onUnreachable).toBe("allow");
+    expect(targa.onLimit).toBe("allow");
     expect(targa.ruleset).toBeUndefined();
   });
 
@@ -63,8 +69,10 @@ describe("construction", () => {
       timeoutMs: 500,
       maxRetries: 0,
       onUnreachable: "raise",
+      onLimit: "raise",
       ruleset: "2027.01.9",
     });
+    expect(targa.onLimit).toBe("raise");
     expect(targa.baseUrl).toBe("https://x.test");
     expect(targa.timeoutMs).toBe(500);
     expect(targa.maxRetries).toBe(0);
@@ -75,6 +83,7 @@ describe("construction", () => {
   it("refuses bad options", () => {
     expect(() => new Targa("")).toThrow(/API key/);
     expect(() => new Targa(KEY, { onUnreachable: "maybe" as "allow" })).toThrow(/onUnreachable/);
+    expect(() => new Targa(KEY, { onLimit: "maybe" as "allow" })).toThrow(/onLimit/);
     expect(() => new Targa(KEY, { maxRetries: -1 })).toThrow(/maxRetries/);
     expect(() => new Targa(KEY, { timeoutMs: 0 })).toThrow(/timeoutMs must be more than 0/);
     // A NaN or a fraction, say read from the environment, must not retry for ever.
@@ -168,7 +177,9 @@ describe("check", () => {
     });
     // The headers ride along without becoming part of the data.
     expect(JSON.parse(JSON.stringify(verdict))).toEqual(VERDICT);
-    expect(Object.keys(verdict)).not.toContain("meta");
+    expect(Object.keys(verdict)).toEqual(Object.keys(VERDICT));
+    // A verdict the API sent is not a local one.
+    expect(verdict.isLocal).toBe(false);
   });
 
   it("takes every field", async () => {
@@ -294,10 +305,24 @@ describe("check", () => {
 
   it.each([
     ["period", (t: Targa) => t.usage()],
-    ["space_id", (t: Targa) => t.spaces.set("s1", {})],
-    ["space_id", (t: Targa) => t.spaces.settings("s1")],
+    ["project_id, scope", (t: Targa) => t.key()],
+    ["id, level, recommended", (t: Targa) => t.getVerdict("vd_1")],
+    ["id, level, recommended", (t: Targa) => t.events.verdict("s1", "e1")],
+    ["data, has_more", (t: Targa) => t.laterVerdicts()],
+    ["data, has_more", (t: Targa) => collect(t.spaces.list())],
+    ["data, has_more", (t: Targa) => collect(t.policies.list())],
+    ["data, has_more", (t: Targa) => collect(t.lists.list("blocked_actors"))],
+    ["id, resolved", (t: Targa) => t.spaces.set("s1", {})],
+    ["id, resolved", (t: Targa) => t.spaces.update("s1", {})],
+    ["id, resolved", (t: Targa) => t.spaces.get("s1")],
     ["name", (t: Targa) => t.policies.set("p", {})],
+    ["name", (t: Targa) => t.policies.get("p")],
     ["value", (t: Targa) => t.lists.add("blocked_actors", "a1")],
+    ["entries", (t: Targa) => t.lists.addMany("blocked_actors", [{ value: "a1" }])],
+    ["deleted", (t: Targa) => t.lists.removeMany("blocked_actors", ["a1"])],
+    ["url, pending", (t: Targa) => t.webhook.get()],
+    ["envelope_id, delivered", (t: Targa) => t.webhook.test()],
+    ["queued", (t: Targa) => t.webhook.replay({ cursor: "vc_1" })],
   ])("needs %s, so any JSON object is not enough", async (field, call) => {
     // Another JSON API behind a wrong baseUrl answers {"ok": true}: not Targa.
     const mock = new Mock(reply(200, { ok: true }));
@@ -336,7 +361,7 @@ describe("when Targa cannot be reached", () => {
       scope: "event",
       level: "green",
       recommended: "allow",
-      final: true,
+      final: false,
       automated: true,
       degraded: "unreachable",
       space_id: "s1",
@@ -344,10 +369,12 @@ describe("when Targa cannot be reached", () => {
       actor_id: "a1",
       reason: { category: "none", basis: "targa" },
     });
-    expect(Date.parse(verdict.created)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(verdict.created_at)).toBeGreaterThanOrEqual(before);
+    expect(verdict.isLocal).toBe(true);
     expect(verdict.meta.status).toBeNull();
     expect(verdict.meta.requestId).toBeNull();
     expect(Object.keys(verdict)).not.toContain("meta");
+    expect(Object.keys(verdict)).not.toContain("isLocal");
   });
 
   it.each(UNREACHABLE)("check rejects on %s when told to", async (_name, answer, type) => {
@@ -402,14 +429,85 @@ describe("when Targa cannot be reached", () => {
   });
 
   it.each([
-    ["invalid_request", 400, BadRequestError],
-    ["unauthorized", 401, AuthenticationError],
+    ["invalid_request", 400, BadRequestError, 1],
+    ["unauthorized", 401, AuthenticationError, 1],
+    ["rate_limited", 429, RateLimitedError, 3],
+    ["event_in_progress", 409, EventInProgressError, 3],
+    ["space_deleting", 409, SpaceDeletingError, 3],
+    ["event_id_conflict", 409, EventIdConflictError, 1],
+    ["space_deleted", 409, SpaceDeletedError, 1],
+  ] as const)("%s always rejects, even when failing open", async (code, status, type, tries) => {
+    const seen: unknown[] = [];
+    const mock = new Mock(fail(code, status, { "Retry-After": "1" }));
+    const error = await rejection(
+      mock
+        .client({ onUnreachable: "allow", onLimit: "allow", onFailOpen: (e) => seen.push(e) })
+        .check(EVENT),
+    );
+    expect((error as Error).constructor).toBe(type);
+    expect(mock.requests).toHaveLength(tries);
+    expect(seen).toEqual([]);
+  });
+
+  it.each([
     ["allowance_exhausted", 429, AllowanceExhaustedError],
-    ["rate_limited", 429, RateLimitedError],
-  ] as const)("%s always rejects, even when failing open", async (code, status, type) => {
-    const mock = new Mock(fail(code, status));
-    const error = await rejection(mock.client({ onUnreachable: "allow" }).check(EVENT));
-    expect(error).toBeInstanceOf(type);
+    ["payment_required", 402, PaymentRequiredError],
+  ] as const)("check answers %s with a local verdict by default", async (code, status, type) => {
+    const seen: Array<[unknown, unknown]> = [];
+    const answer = fail(code, status, { "Retry-After": "3600" }, { resets_at: "2027-02-02T00:00:00Z" });
+    let mock = new Mock(answer);
+    const verdict = await mock
+      .client({ onUnreachable: "raise", onFailOpen: (error, event) => seen.push([error, event.id]) })
+      .check(EVENT);
+    expect(mock.requests).toHaveLength(1);
+    expect(verdict).toMatchObject({
+      id: "local",
+      level: "green",
+      recommended: "allow",
+      final: false,
+      degraded: code,
+      event_id: "e1",
+    });
+    expect(verdict.isLocal).toBe(true);
+    expect(verdict.reason.text).toMatch(/so the event was allowed unread\.$/);
+    expect(seen).toHaveLength(1);
+    expect((seen[0]?.[0] as Error).constructor).toBe(type);
+    expect(seen[0]?.[1]).toBe("e1");
+    if (code === "allowance_exhausted") {
+      expect((seen[0]?.[0] as AllowanceExhaustedError).resetsAt).toEqual(
+        new Date("2027-02-02T00:00:00Z"),
+      );
+    }
+
+    // Told to raise: by the client, or for one call.
+    mock = new Mock(answer);
+    let error = await rejection(mock.client({ onLimit: "raise" }).check(EVENT));
+    expect((error as Error).constructor).toBe(type);
+    error = await rejection(mock.client().check(EVENT, { onLimit: "raise" }));
+    expect((error as Error).constructor).toBe(type);
+    // One call may allow what the client raises.
+    const allowed = await mock.client({ onLimit: "raise" }).check(EVENT, { onLimit: "allow" });
+    expect(allowed.degraded).toBe(code);
+    expect(seen).toHaveLength(1);
+    await expect(mock.client().check(EVENT, { onLimit: "maybe" as "allow" })).rejects.toThrow(
+      /onLimit is "allow" or "raise"/,
+    );
+    expect(mock.requests).toHaveLength(3);
+  });
+
+  it("the allowance error says when it resets, when the answer did", async () => {
+    const reset = async (extra: Record<string, unknown>) => {
+      const mock = new Mock(fail("allowance_exhausted", 429, {}, extra));
+      const error = await rejection(mock.client().usage());
+      expect(error).toBeInstanceOf(AllowanceExhaustedError);
+      return (error as AllowanceExhaustedError).resetsAt;
+    };
+    expect(await reset({ resets_at: "2027-03-01T00:00:00Z" })).toEqual(
+      new Date("2027-03-01T00:00:00Z"),
+    );
+    expect(await reset({})).toBeUndefined();
+    expect(await reset({ resets_at: "soon" })).toBeUndefined();
+    expect(await reset({ resets_at: 7 })).toBeUndefined();
   });
 
   it("only check fails open", async () => {
@@ -428,12 +526,15 @@ describe("errors", () => {
     ["time_out_of_range", 400, BadRequestError],
     ["unauthorized", 401, AuthenticationError],
     ["payment_required", 402, PaymentRequiredError],
-    ["spend_limit_reached", 402, SpendLimitReachedError],
     ["forbidden", 403, PermissionDeniedError],
-    ["level_required", 403, PermissionDeniedError],
+    ["tier_required", 403, TierRequiredError],
     ["not_found", 404, NotFoundError],
     ["idempotency_conflict", 409, ConflictError],
     ["idempotency_in_progress", 409, IdempotencyInProgressError],
+    ["event_in_progress", 409, EventInProgressError],
+    ["event_id_conflict", 409, EventIdConflictError],
+    ["space_deleting", 409, SpaceDeletingError],
+    ["space_deleted", 409, SpaceDeletedError],
     ["text_too_long", 413, PayloadTooLargeError],
     ["batch_too_large", 413, PayloadTooLargeError],
     ["body_too_large", 413, PayloadTooLargeError],
@@ -468,6 +569,26 @@ describe("errors", () => {
     expect(error.meta.status).toBe(status);
     expect(error.retryAfter).toBe(0);
     expect(error.message).toBe(`${status} ${code} Title of ${code}: What went wrong.`);
+  });
+
+  it("the new errors keep their families, and codes that are gone are typed by status", async () => {
+    for (const type of [
+      IdempotencyInProgressError,
+      EventInProgressError,
+      EventIdConflictError,
+      SpaceDeletingError,
+      SpaceDeletedError,
+    ]) {
+      expect(type.prototype).toBeInstanceOf(ConflictError);
+    }
+    expect(TierRequiredError.prototype).toBeInstanceOf(PermissionDeniedError);
+    for (const [code, status, type] of [
+      ["level_required", 403, PermissionDeniedError],
+      ["spend_limit_reached", 402, APIError],
+    ] as const) {
+      const error = await rejection(new Mock(fail(code, status)).client().usage());
+      expect((error as Error).constructor).toBe(type);
+    }
   });
 
   it.each([
@@ -586,6 +707,28 @@ describe("retries", () => {
     expect(mock.requests.map((r) => r.headers["idempotency-key"])).toEqual(["k-1", "k-1"]);
   });
 
+  it.each([
+    ["event_in_progress", EventInProgressError, "1"],
+    ["space_deleting", SpaceDeletingError, "5"],
+  ] as const)("try %s again after Retry-After, then reject", async (code, type, wait) => {
+    let mock = new Mock(fail(code, 409, { "Retry-After": wait }), reply(200, VERDICT));
+    const verdict = await mock.client().check(EVENT);
+    expect(verdict.id).toBe("vd_1");
+    expect(verdict.isLocal).toBe(false);
+    expect(mock.delays).toEqual([Number(wait) * 1000]);
+
+    // Out of tries: the error, never a local verdict.
+    mock = new Mock(fail(code, 409, { "Retry-After": wait }));
+    const error = await rejection(mock.client().check(EVENT));
+    expect((error as Error).constructor).toBe(type);
+    expect(mock.requests).toHaveLength(3);
+
+    // Longer than the client may wait: the error at once.
+    mock = new Mock(fail(code, 409, { "Retry-After": "600" }));
+    await expect(mock.client().check(EVENT)).rejects.toBeInstanceOf(type);
+    expect(mock.requests).toHaveLength(1);
+  });
+
   it("try rate_limited again, then reject", async () => {
     const mock = new Mock(fail("rate_limited", 429, { "Retry-After": "1" }));
     const error = (await rejection(mock.client().usage())) as RateLimitedError;
@@ -605,9 +748,11 @@ describe("retries", () => {
     ["allowance_exhausted", 429],
     ["invalid_request", 400],
     ["payment_required", 402],
-    ["spend_limit_reached", 402],
+    ["tier_required", 403],
     ["not_found", 404],
     ["idempotency_conflict", 409],
+    ["event_id_conflict", 409],
+    ["space_deleted", 409],
   ] as const)("never try %s again", async (code, status) => {
     const mock = new Mock(fail(code, status, { "Retry-After": "1" }));
     await expect(mock.client().spaces.delete("s1")).rejects.toBeInstanceOf(APIError);
@@ -635,7 +780,7 @@ describe("idempotency", () => {
     const mock = new Mock(
       fail("unavailable", 503),
       new TypeError("x"),
-      reply(200, { space_id: "s1" }),
+      reply(200, { id: "s1", resolved: {} }),
     );
     const targa = mock.client();
     await targa.spaces.set("s1", { policy: "community" });
@@ -655,12 +800,13 @@ describe("idempotency", () => {
     await targa.undo("cs_1", undefined, { idempotencyKey: "fb-2" });
     await targa.spaces.delete("s1", { idempotencyKey: "sp-1" });
     await targa.actors.delete("a1", { idempotencyKey: "ac-1" });
-    await targa.events.delete("e1", "s1", { idempotencyKey: "ev-1" });
+    await targa.events.delete("s1", "e1", { idempotencyKey: "ev-1" });
     await targa.policies.delete("p", { idempotencyKey: "po-1" });
     await targa.lists.remove("blocked_actors", "a1", { idempotencyKey: "li-1" });
     await targa.webhook.delete({ idempotencyKey: "wh-1" });
-    mock.answers = [reply(200, { url: "u", value: "v", name: "n", space_id: "s" })];
+    mock.answers = [reply(200, { url: "u", value: "v", name: "n", id: "s", resolved: {} })];
     await targa.spaces.set("s1", {}, { idempotencyKey: "sp-2" });
+    await targa.spaces.update("s1", {}, { idempotencyKey: "sp-3" });
     await targa.policies.set("p", {}, { idempotencyKey: "po-2" });
     await targa.lists.add("blocked_actors", "a1", undefined, { idempotencyKey: "li-2" });
     await targa.webhook.set("https://example.com/hook", { idempotencyKey: "wh-2" });
@@ -674,6 +820,7 @@ describe("idempotency", () => {
       "li-1",
       "wh-1",
       "sp-2",
+      "sp-3",
       "po-2",
       "li-2",
       "wh-2",
@@ -684,7 +831,7 @@ describe("idempotency", () => {
         /idempotencyKey/,
       );
     }
-    expect(mock.requests).toHaveLength(12);
+    expect(mock.requests).toHaveLength(13);
   });
 
   it("lets a lost answer to webhook.set be replayed with the same key", async () => {
@@ -704,13 +851,19 @@ describe("idempotency", () => {
     );
   });
 
-  it("is sent on PUT, DELETE and feedback only", async () => {
+  it("is sent on PUT, PATCH, DELETE and feedback only", async () => {
     const mock = new Mock(
       reply(200, {
         ...VERDICT,
         results: [],
-        verdicts: [],
+        data: [],
+        has_more: false,
+        resolved: {},
+        entries: [],
+        deleted: 0,
         url: "u",
+        envelope_id: "wh_1",
+        delivered: true,
         queued: 0,
         status: "ok",
       }),
@@ -720,6 +873,7 @@ describe("idempotency", () => {
       () => targa.feedback({ verdict_id: "vd_1", kind: "wrong" }),
       () => targa.actors.delete("a1"),
       () => targa.webhook.set("https://example.com/hook"),
+      () => targa.spaces.update("s1", { policy: null }),
     ];
     for (const call of withKey) {
       await call();
@@ -728,9 +882,15 @@ describe("idempotency", () => {
     const without: Array<[() => Promise<unknown>, string]> = [
       [() => targa.check(EVENT), "POST /v1/events"],
       [() => targa.batch([EVENT]), "POST /v1/events/batch"],
-      [() => targa.verdicts(), "GET /v1/verdicts?limit=100"],
+      [() => targa.laterVerdicts(), "GET /v1/verdicts?limit=100"],
+      [() => targa.lists.addMany("blocked_actors", []), "POST /v1/lists/blocked_actors/entries"],
+      [
+        () => targa.lists.removeMany("blocked_actors", []),
+        "POST /v1/lists/blocked_actors/entries/delete",
+      ],
       [() => targa.webhook.rotate(), "POST /v1/webhook/rotate"],
-      [() => targa.webhook.replay("c"), "POST /v1/webhook/replay"],
+      [() => targa.webhook.test(), "POST /v1/webhook/test"],
+      [() => targa.webhook.replay({ cursor: "c" }), "POST /v1/webhook/replay"],
       [() => targa.health(), "GET /v1/health"],
     ];
     for (const [call, target] of without) {
@@ -772,6 +932,7 @@ describe("batch and later verdicts", () => {
     });
     expect(batch.results[0]?.verdict?.level).toBe("red");
     expect(batch.results[0]?.verdict?.meta.requestId).toBe("req_b");
+    expect(batch.results[0]?.verdict?.isLocal).toBe(false);
     expect(batch.results[1]?.error?.code).toBe("text_too_long");
     expect(batch.results[2]).toEqual({ event_id: "e3", stored: true, new: 1 });
     expect(batch.meta.requestId).toBe("req_b");
@@ -859,35 +1020,44 @@ describe("batch and later verdicts", () => {
     expect(seen[0]?.[1]).toBe("e1");
   });
 
-  it("verdicts reads one page", async () => {
+  it("laterVerdicts reads one page", async () => {
     const mock = new Mock(
-      reply(200, { verdicts: [VERDICT, CONVERSATION], next_cursor: "c2", has_more: true }),
+      reply(200, { data: [VERDICT, CONVERSATION], next_cursor: "c2", has_more: true }),
     );
     const targa = mock.client();
-    const page = await targa.verdicts();
+    const page = await targa.laterVerdicts();
     expect(mock.last.target).toBe("GET /v1/verdicts?limit=100");
     expect(mock.last.rawBody).toBeUndefined();
     expect(mock.last.headers).not.toHaveProperty("content-type");
-    expect(page.verdicts.map((verdict) => verdict.scope)).toEqual(["event", "conversation"]);
-    expect(page.verdicts[1]?.actors?.[0]?.part).toBe("lead");
-    expect(page.verdicts[1]?.meta.status).toBe(200);
+    expect(page.data.map((verdict) => verdict.scope)).toEqual(["event", "conversation"]);
+    expect(page.data[1]?.actors?.[0]?.part).toBe("lead");
+    expect(page.data[1]?.meta.status).toBe(200);
+    expect(page.data.map((verdict) => verdict.isLocal)).toEqual([false, false]);
     expect(page.next_cursor).toBe("c2");
     expect(page.has_more).toBe(true);
     expect(page.meta.status).toBe(200);
 
-    await targa.verdicts({ cursor: "c 2&x", limit: 5 });
+    await targa.laterVerdicts({ cursor: "c 2&x", limit: 5 });
     expect(mock.last.target).toBe("GET /v1/verdicts?cursor=c+2%26x&limit=5");
-    await targa.verdicts({ cursor: null });
+    await targa.laterVerdicts({ cursor: null });
     expect(mock.last.target).toBe("GET /v1/verdicts?limit=100");
+
+    await targa.laterVerdicts({ space: "s 1" });
+    expect(mock.last.target).toBe("GET /v1/verdicts?limit=100&space=s+1");
+    await targa.laterVerdicts({ cursor: "vc_7", space: "s1", eventId: "e/1" });
+    expect(mock.last.target).toBe("GET /v1/verdicts?cursor=vc_7&limit=100&space=s1&event_id=e%2F1");
+    const sent = mock.requests.length;
+    await expect(targa.laterVerdicts({ eventId: "e1" })).rejects.toThrow(/eventId needs space/);
+    expect(mock.requests).toHaveLength(sent);
   });
 
-  it("iterVerdicts follows the cursor while more are waiting", async () => {
+  it("iterLaterVerdicts follows the cursor while more are waiting", async () => {
     const mock = new Mock(
-      reply(200, { verdicts: [{ ...VERDICT, id: "v1" }], next_cursor: "c1", has_more: true }),
-      reply(200, { verdicts: [], next_cursor: "c2", has_more: true }),
-      reply(200, { verdicts: [{ ...VERDICT, id: "v2" }], next_cursor: "c3", has_more: false }),
+      reply(200, { data: [{ ...VERDICT, id: "v1" }], next_cursor: "c1", has_more: true }),
+      reply(200, { data: [], next_cursor: "c2", has_more: true }),
+      reply(200, { data: [{ ...VERDICT, id: "v2" }], next_cursor: "c3", has_more: false }),
     );
-    const seen = await collect(mock.client().iterVerdicts({ cursor: "c0", limit: 1 }));
+    const seen = await collect(mock.client().iterLaterVerdicts({ cursor: "c0", limit: 1 }));
     expect(seen.map((verdict) => verdict.id)).toEqual(["v1", "v2"]);
     expect(seen[0]?.meta.status).toBe(200);
     expect(mock.requests.map((request) => request.target)).toEqual([
@@ -898,22 +1068,54 @@ describe("batch and later verdicts", () => {
   });
 
   it("an empty last page ends the iteration and keeps the cursor", async () => {
-    const mock = new Mock(reply(200, { verdicts: [], next_cursor: "c5", has_more: false }));
-    const pager = mock.client().iterVerdicts();
+    const mock = new Mock(reply(200, { data: [], next_cursor: "c5", has_more: false }));
+    const pager = mock.client().iterLaterVerdicts();
     expect(pager.cursor).toBeNull();
     expect(await collect(pager)).toEqual([]);
     expect(mock.last.target).toBe("GET /v1/verdicts?limit=100");
     expect(pager.cursor).toBe("c5");
   });
 
-  it("a page without verdicts is not Targa", async () => {
-    const error = await rejection(new Mock(reply(200, {})).client().verdicts());
-    expect(error).toBeInstanceOf(UnexpectedResponseError);
+  it("iterLaterVerdicts keeps to a space and an event", async () => {
+    const mock = new Mock(
+      reply(200, { data: [{ ...VERDICT, id: "v1" }], next_cursor: "vc_2", has_more: true }),
+      reply(200, { data: [], next_cursor: "vc_2", has_more: false }),
+    );
+    const pager = mock.client().iterLaterVerdicts({ space: "s1", eventId: "e1" });
+    const seen = await collect(pager);
+    expect(seen.map((verdict) => verdict.isLocal)).toEqual([false]);
+    expect(pager.cursor).toBe("vc_2");
+    expect(mock.requests.map((request) => request.target)).toEqual([
+      "GET /v1/verdicts?limit=100&space=s1&event_id=e1",
+      "GET /v1/verdicts?cursor=vc_2&limit=100&space=s1&event_id=e1",
+    ]);
+  });
+
+  it("getVerdict and events.verdict read one verdict", async () => {
+    const mock = new Mock(
+      reply(200, { ...VERDICT, supersedes: "vd_0" }, { "Targa-Request-Id": "req_v" }),
+    );
+    const targa = mock.client();
+    let verdict = await targa.getVerdict("vd/1");
+    expect(mock.last.target).toBe("GET /v1/verdicts/vd%2F1");
+    expect(verdict.supersedes).toBe("vd_0");
+    expect(verdict.isLocal).toBe(false);
+    expect(verdict.meta.requestId).toBe("req_v");
+    expect(JSON.parse(JSON.stringify(verdict))).toEqual({ ...VERDICT, supersedes: "vd_0" });
+
+    verdict = await targa.events.verdict("room/1", "e#1");
+    expect(mock.last.target).toBe("GET /v1/spaces/room%2F1/events/e%231/verdict");
+    expect(verdict.level).toBe("red");
+    expect(verdict.isLocal).toBe(false);
+
+    mock.answers = [fail("not_found", 404)];
+    await expect(targa.getVerdict("nope")).rejects.toBeInstanceOf(NotFoundError);
+    await expect(targa.events.verdict("s1", "nope")).rejects.toBeInstanceOf(NotFoundError);
   });
 
   it("a page with more but no cursor ends the iteration", async () => {
-    const mock = new Mock(reply(200, { verdicts: [VERDICT], has_more: true }));
-    const pager = mock.client().iterVerdicts({ cursor: "c0" });
+    const mock = new Mock(reply(200, { data: [VERDICT], has_more: true }));
+    const pager = mock.client().iterLaterVerdicts({ cursor: "c0" });
     expect((await collect(pager)).map((v) => v.id)).toEqual(["vd_1"]);
     expect(mock.requests).toHaveLength(1);
     expect(pager.cursor).toBe("c0");
@@ -922,17 +1124,17 @@ describe("batch and later verdicts", () => {
   it("the pager cursor resumes where the caller stopped", async () => {
     const mock = new Mock(
       reply(200, {
-        verdicts: [
+        data: [
           { ...VERDICT, id: "v1" },
           { ...VERDICT, id: "v2" },
         ],
         next_cursor: "c1",
         has_more: true,
       }),
-      reply(200, { verdicts: [{ ...VERDICT, id: "v3" }], next_cursor: "c2", has_more: false }),
+      reply(200, { data: [{ ...VERDICT, id: "v3" }], next_cursor: "c2", has_more: false }),
     );
     const targa = mock.client();
-    const pager = targa.iterVerdicts({ cursor: "c0", maxRetries: 0 });
+    const pager = targa.iterLaterVerdicts({ cursor: "c0", maxRetries: 0 });
     expect((await pager.next()).value?.id).toBe("v1");
     expect(pager.cursor).toBe("c0");
     expect((await pager.next()).value?.id).toBe("v2");
@@ -943,8 +1145,8 @@ describe("batch and later verdicts", () => {
     expect(pager.cursor).toBe("c2");
     expect(pager[Symbol.asyncIterator]()).toBe(pager);
 
-    mock.answers = [reply(200, { verdicts: [], next_cursor: "c2", has_more: false })];
-    const again = targa.iterVerdicts({ cursor: pager.cursor });
+    mock.answers = [reply(200, { data: [], next_cursor: "c2", has_more: false })];
+    const again = targa.iterLaterVerdicts({ cursor: pager.cursor });
     expect(await collect(again)).toEqual([]);
     expect(mock.last.target).toBe("GET /v1/verdicts?cursor=c2&limit=100");
   });
@@ -960,15 +1162,15 @@ describe("feedback", () => {
     expect(meta.status).toBe(204);
     expect(meta.requestId).toBe("req_f");
 
-    await targa.feedback({ case: "cs_1", kind: "confirmed" });
-    expect(mock.last.body).toEqual({ case: "cs_1", kind: "confirmed" });
+    await targa.feedback({ case_id: "cs_1", kind: "confirmed" });
+    expect(mock.last.body).toEqual({ case_id: "cs_1", kind: "confirmed" });
 
     await targa.undo("cs_1");
-    expect(mock.last.body).toEqual({ case: "cs_1", kind: "undone" });
+    expect(mock.last.body).toEqual({ case_id: "cs_1", kind: "undone" });
     await targa.undo("cs_1", "our mistake");
-    expect(mock.last.body).toEqual({ case: "cs_1", kind: "undone", note: "our mistake" });
+    expect(mock.last.body).toEqual({ case_id: "cs_1", kind: "undone", note: "our mistake" });
 
-    await expect(targa.feedback({ kind: "wrong" })).rejects.toThrow(/verdict_id or a case/);
+    await expect(targa.feedback({ kind: "wrong" })).rejects.toThrow(/verdict_id or a case_id/);
     expect(mock.requests).toHaveLength(4);
   });
 });
@@ -982,25 +1184,117 @@ const VIEW = {
   idle_checks: ["join_flood"],
 };
 
-describe("spaces, actors and events", () => {
-  it("spaces.set and spaces.settings", async () => {
-    const mock = new Mock(reply(200, VIEW));
-    const targa = mock.client();
-    const config = {
-      tier: "context",
-      policy: "community",
-      settings: { memory_window: "30d" },
-    } as const;
-    let view = await targa.spaces.set("room/1 ü?", config);
-    expect(mock.last.target).toBe("PUT /v1/spaces/room%2F1%20%C3%BC%3F");
-    expect(mock.last.body).toEqual(config);
-    expect(view.settings.strictness?.layer).toBe("ruleset");
-    expect(view.idle_checks).toEqual(["join_flood"]);
+const SPACE = {
+  id: "s1",
+  config: { tier: "context", policy: "community", settings: { memory_window: "30d" } },
+  resolved: VIEW,
+  created_at: "2027-02-01T10:00:00Z",
+};
 
-    view = await targa.spaces.settings("s1");
-    expect(mock.last.target).toBe("GET /v1/spaces/s1/settings");
-    expect(view.policy).toBe("community");
-    expect(view.meta.status).toBe(200);
+describe("key", () => {
+  it("says what the key is", async () => {
+    const view = {
+      project_id: "pr_1",
+      test: true,
+      scope: "events",
+      max_tier: "context",
+      limits: { calls_per_second: 5, calls_in_progress: 5, events_per_day: null },
+      key_hint: "kkkk",
+      ruleset: "2027.02.1",
+    };
+    const mock = new Mock(reply(200, view, { "Targa-Request-Id": "req_k" }));
+    const key = await mock.client().key();
+    expect(mock.last.target).toBe("GET /v1/key");
+    expect(key).toEqual(view);
+    expect(key.limits.events_per_day).toBeNull();
+    expect(key.meta.requestId).toBe("req_k");
+  });
+});
+
+describe("spaces, actors and events", () => {
+  it("spaces.set, spaces.update and spaces.get", async () => {
+    const mock = new Mock(reply(200, SPACE));
+    const targa = mock.client();
+    let space = await targa.spaces.set("room/1 ü?", SPACE.config as never);
+    expect(mock.last.target).toBe("PUT /v1/spaces/room%2F1%20%C3%BC%3F");
+    expect(mock.last.body).toEqual(SPACE.config);
+    expect(space.config.policy).toBe("community");
+    expect(space.resolved.settings.strictness?.layer).toBe("ruleset");
+    expect(space.resolved.idle_checks).toEqual(["join_flood"]);
+
+    const patch = { policy: null, settings: { memory_window: null, strictness: "strict" } } as const;
+    space = await targa.spaces.update("s/1", patch);
+    expect(mock.last.target).toBe("PATCH /v1/spaces/s%2F1");
+    // A null is sent: it puts the field back to its default.
+    expect(mock.last.rawBody).toBe(JSON.stringify(patch));
+    expect(space.id).toBe("s1");
+
+    space = await targa.spaces.get("s1");
+    expect(mock.last.target).toBe("GET /v1/spaces/s1");
+    expect(mock.last.rawBody).toBeUndefined();
+    expect(space.resolved.policy).toBe("community");
+    expect(space.created_at).toBe("2027-02-01T10:00:00Z");
+    expect(space.meta.status).toBe(200);
+
+    mock.answers = [fail("not_found", 404)];
+    await expect(targa.spaces.get("never")).rejects.toBeInstanceOf(NotFoundError);
+    // The read of the settings alone is gone: use get(id).resolved.
+    expect(targa.spaces).not.toHaveProperty("settings");
+  });
+
+  it("spaces.list pages through every space", async () => {
+    const mock = new Mock(
+      reply(200, {
+        data: [{ id: "s1", tier: "context", policy: "community", created_at: "t1" }],
+        next_cursor: "c1",
+        has_more: true,
+      }),
+      reply(200, { data: [{ id: "s2", created_at: "t2" }], next_cursor: null, has_more: false }),
+    );
+    const pager = mock.client().spaces.list({ limit: 1 });
+    const spaces = await collect(pager);
+    expect(spaces.map((space) => space.id)).toEqual(["s1", "s2"]);
+    expect(spaces[1]?.tier).toBeUndefined();
+    expect(spaces[0]?.meta.status).toBe(200);
+    expect(pager.cursor).toBeNull();
+    expect(mock.requests.map((request) => request.target)).toEqual([
+      "GET /v1/spaces?limit=1",
+      "GET /v1/spaces?cursor=c1&limit=1",
+    ]);
+  });
+
+  it("spaces.delete gets a timeout that fits the server", async () => {
+    vi.useFakeTimers();
+    const hang = (_url: string, init: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        (init.signal as AbortSignal).addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")),
+        );
+      });
+    expect(SPACE_DELETE_TIMEOUT_MS).toBe(90_000);
+    let mock = new Mock(hang);
+    let pending = rejection(mock.client({ maxRetries: 0 }).spaces.delete("s1"));
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(mock.requests).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(((await pending) as Error).message).toBe("no answer within 90000 ms");
+
+    mock = new Mock(hang);
+    pending = rejection(mock.client({ maxRetries: 0, timeoutMs: 120_000 }).spaces.delete("s1"));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(((await pending) as Error).message).toBe("no answer within 120000 ms");
+
+    mock = new Mock(hang);
+    pending = rejection(mock.client().spaces.delete("s1", { timeoutMs: 5, maxRetries: 0 }));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(((await pending) as Error).message).toBe("no answer within 5 ms");
+    vi.useRealTimers();
+
+    // A delete that could not finish yet is sent again after the wait.
+    mock = new Mock(fail("space_deleting", 409, { "Retry-After": "5" }), reply(204));
+    expect((await mock.client().spaces.delete("s1")).status).toBe(204);
+    expect(mock.delays).toEqual([5000]);
+    expect(new Set(mock.requests.map((r) => r.headers["idempotency-key"])).size).toBe(1);
   });
 
   it("deletes", async () => {
@@ -1010,8 +1304,8 @@ describe("spaces, actors and events", () => {
     expect(mock.last.target).toBe("DELETE /v1/spaces/s%2F1");
     await targa.actors.delete("a 1");
     expect(mock.last.target).toBe("DELETE /v1/actors/a%201");
-    await targa.events.delete("e#1", "s 1");
-    expect(mock.last.target).toBe("DELETE /v1/events/e%231?space=s+1");
+    await targa.events.delete("s 1", "e#1");
+    expect(mock.last.target).toBe("DELETE /v1/spaces/s%201/events/e%231");
     await targa.policies.delete("my-policy");
     expect(mock.last.target).toBe("DELETE /v1/policies/my-policy");
     await targa.lists.remove("blocked_domains", "bad.example");
@@ -1157,32 +1451,42 @@ describe("policies and lists", () => {
     const mock = new Mock(
       reply(
         200,
-        { policies: [{ name: "community", settings: {} }, { name: "mine", x: 1 }] },
+        { data: [{ name: "community", settings: {} }], next_cursor: "c1", has_more: true },
         { "Targa-Request-Id": "req_p" },
       ),
+      reply(200, { data: [{ name: "mine", x: 1 }], next_cursor: null, has_more: false }),
     );
     const targa = mock.client();
-    const policies = await targa.policies.list();
-    expect(mock.last.target).toBe("GET /v1/policies");
-    expect(Array.isArray(policies)).toBe(true);
+    const pager = targa.policies.list();
+    const policies = await collect(pager);
+    expect(mock.requests.map((request) => request.target)).toEqual([
+      "GET /v1/policies",
+      "GET /v1/policies?cursor=c1",
+    ]);
     expect(policies.map((policy) => policy.name)).toEqual(["community", "mine"]);
     expect(policies[1]?.x).toBe(1);
-    expect(policies.meta.requestId).toBe("req_p");
+    expect(policies[0]?.meta.requestId).toBe("req_p");
+    expect(pager.cursor).toBeNull();
 
     mock.answers = [reply(200, { name: "mine", settings: { strictness: "strict" } })];
-    const policy = await targa.policies.set("mine", { strictness: "strict" });
+    let policy = await targa.policies.set("mine", { strictness: "strict" });
     expect(mock.last.target).toBe("PUT /v1/policies/mine");
     expect(mock.last.body).toEqual({ strictness: "strict" });
     expect(policy.settings.strictness).toBe("strict");
 
-    mock.answers = [reply(200, { policies: [] })];
-    expect(await targa.policies.list()).toEqual([]);
+    policy = await targa.policies.get("my policy");
+    expect(mock.last.target).toBe("GET /v1/policies/my%20policy");
+    expect(policy.name).toBe("mine");
+
+    mock.answers = [reply(200, { data: [], next_cursor: null, has_more: false })];
+    expect(await collect(targa.policies.list({ limit: 500, cursor: "c9" }))).toEqual([]);
+    expect(mock.last.target).toBe("GET /v1/policies?cursor=c9&limit=500");
   });
 
   it("lists.list pages through every entry", async () => {
     let mock = new Mock(
-      reply(200, { entries: [{ value: "a1", note: "n" }], next_cursor: "c1" }),
-      reply(200, { entries: [{ value: "a2" }], next_cursor: null }),
+      reply(200, { data: [{ value: "a1", note: "n" }], next_cursor: "c1", has_more: true }),
+      reply(200, { data: [{ value: "a2" }], next_cursor: null, has_more: false }),
     );
     const pager = mock.client().lists.list("trusted_actors", { limit: 1 });
     const entries = await collect(pager);
@@ -1194,7 +1498,7 @@ describe("policies and lists", () => {
       "GET /v1/lists/trusted_actors?cursor=c1&limit=1",
     ]);
 
-    mock = new Mock(reply(200, { entries: [], next_cursor: null }));
+    mock = new Mock(reply(200, { data: [], next_cursor: null, has_more: false }));
     expect(await collect(mock.client().lists.list("blocked_actors"))).toEqual([]);
     expect(mock.last.target).toBe("GET /v1/lists/blocked_actors");
 
@@ -1204,16 +1508,45 @@ describe("policies and lists", () => {
 
   it("lists.list takes a cursor and says where it stopped", async () => {
     const mock = new Mock(
-      reply(200, { entries: [{ value: "a3" }, { value: "a4" }], next_cursor: "c4" }),
+      reply(200, { data: [{ value: "a3" }, { value: "a4" }], next_cursor: "c4", has_more: true }),
     );
     const pager = mock.client().lists.list("trusted_actors", { cursor: "c2", maxRetries: 0 });
     expect((await pager.next()).value?.value).toBe("a3");
     expect(pager.cursor).toBe("c2");
     expect((await pager.next()).value?.value).toBe("a4");
     expect(mock.last.target).toBe("GET /v1/lists/trusted_actors?cursor=c2");
-    mock.answers = [reply(200, { entries: [], next_cursor: "" })];
+    mock.answers = [reply(200, { data: [], next_cursor: "", has_more: false })];
     expect((await pager.next()).done).toBe(true);
+    expect(mock.last.target).toBe("GET /v1/lists/trusted_actors?cursor=c4");
     expect(pager.cursor).toBeNull();
+  });
+
+  it("a list page with more but no cursor ends the iteration", async () => {
+    const mock = new Mock(reply(200, { data: [{ value: "a1" }], next_cursor: null, has_more: true }));
+    const pager = mock.client().lists.list("trusted_actors", { cursor: "c0" });
+    expect(await collect(pager)).toEqual([{ value: "a1" }]);
+    expect(mock.requests).toHaveLength(1);
+    expect(pager.cursor).toBeNull();
+  });
+
+  it("lists.addMany and lists.removeMany carry the values in the body", async () => {
+    const stored = { entries: [{ value: "user/7", note: "n" }, { value: "a2" }] };
+    const mock = new Mock(reply(200, stored, { "Targa-Request-Id": "req_l" }));
+    const targa = mock.client();
+    const added = await targa.lists.addMany(
+      "blocked_actors",
+      new Set([{ value: "user/7", note: "n" }, { value: "a2" }]),
+    );
+    expect(mock.last.target).toBe("POST /v1/lists/blocked_actors/entries");
+    expect(mock.last.body).toEqual(stored);
+    expect(added.entries).toEqual(stored.entries);
+    expect(added.meta.requestId).toBe("req_l");
+
+    mock.answers = [fail("unavailable", 503), reply(200, { deleted: 1 })];
+    const removed = await targa.lists.removeMany("blocked_actors", new Set(["user/7", "gone"]));
+    expect(mock.last.target).toBe("POST /v1/lists/blocked_actors/entries/delete");
+    expect(mock.last.body).toEqual({ values: ["user/7", "gone"] });
+    expect(removed.deleted).toBe(1);
   });
 
   it("lists.add", async () => {
@@ -1229,6 +1562,14 @@ describe("policies and lists", () => {
     expect(mock.last.body).toEqual({});
   });
 });
+
+/** Calls that are not idempotent: a lost answer must not make them happen twice. */
+const ONCE = [
+  (targa: Targa) => targa.webhook.rotate(),
+  (targa: Targa) => targa.webhook.test(),
+  (targa: Targa) => targa.webhook.replay({ cursor: "vc_1" }),
+];
+const ONCE_ANSWER = { url: "u", secret: "whsec_2", queued: 1, envelope_id: "wh_1", delivered: true };
 
 describe("usage and webhook", () => {
   it("usage", async () => {
@@ -1259,18 +1600,54 @@ describe("usage and webhook", () => {
     expect(config.secret).toBeNull();
 
     mock.answers = [reply(202, { queued: 3 }, { "Targa-Request-Id": "req_r" })];
-    const queued = await targa.webhook.replay("c9");
+    let queued = await targa.webhook.replay({ cursor: "vc_9" });
     expect(mock.last.target).toBe("POST /v1/webhook/replay");
-    expect(mock.last.body).toEqual({ cursor: "c9" });
+    expect(mock.last.body).toEqual({ cursor: "vc_9" });
     expect(queued.queued).toBe(3);
     expect(queued.meta.status).toBe(202);
     expect(queued.meta.requestId).toBe("req_r");
 
-    for (const cursor of [undefined, null]) {
-      await targa.webhook.replay(cursor);
-      expect(mock.last.rawBody).toBeUndefined();
-      expect(mock.last.headers).not.toHaveProperty("content-type");
+    queued = await targa.webhook.replay({ since: new Date("2027-02-01T10:00:00Z") });
+    expect(mock.last.body).toEqual({ since: "2027-02-01T10:00:00.000Z" });
+    await targa.webhook.replay({ since: "2027-02-01T10:00:00Z" });
+    expect(mock.last.body).toEqual({ since: "2027-02-01T10:00:00Z" });
+
+    // Exactly one of the two, checked before anything is sent.
+    const sent = mock.requests.length;
+    for (const bad of [{}, { cursor: "vc_9", since: "2027-02-01T10:00:00Z" }, undefined, null]) {
+      await expect(targa.webhook.replay(bad as never)).rejects.toThrow(
+        /replay needs a cursor or a since, one of them/,
+      );
     }
+    expect(mock.requests).toHaveLength(sent);
+  });
+
+  it("webhook.get and webhook.test", async () => {
+    const view = {
+      url: "https://example.com/hook",
+      created_at: "2027-02-01T10:00:00Z",
+      secret_rotated_at: null,
+      last_success_at: "2027-02-01T11:00:00Z",
+      last_failure: { at: "2027-02-01T10:30:00Z", status: null },
+      pending: 2,
+    };
+    const mock = new Mock(reply(200, view));
+    const targa = mock.client();
+    const webhook = await targa.webhook.get();
+    expect(mock.last.target).toBe("GET /v1/webhook");
+    expect(webhook).toEqual(view);
+    expect(webhook.last_failure?.status).toBeNull();
+    expect(webhook).not.toHaveProperty("secret");
+
+    mock.answers = [reply(200, { envelope_id: "wh_9", delivered: false, status: 500 })];
+    const result = await targa.webhook.test();
+    expect(mock.last.target).toBe("POST /v1/webhook/test");
+    expect(mock.last.rawBody).toBeUndefined();
+    expect(result).toEqual({ envelope_id: "wh_9", delivered: false, status: 500 });
+
+    mock.answers = [fail("not_found", 404)];
+    await expect(targa.webhook.get()).rejects.toBeInstanceOf(NotFoundError);
+    await expect(targa.webhook.test()).rejects.toBeInstanceOf(NotFoundError);
   });
 
   it.each([
@@ -1278,23 +1655,23 @@ describe("usage and webhook", () => {
     ["internal", fail("internal", 500)],
     ["a gateway page", raw(502, "bad gateway")],
     ["a network error", new TypeError("fetch failed")],
-  ] as const)("rotate and replay are never tried again after %s", async (_name, answer) => {
-    for (const call of ["rotate", "replay"] as const) {
-      const mock = new Mock(answer, reply(200, { url: "u", secret: "whsec_2", queued: 1 }));
-      await expect(mock.client().webhook[call]()).rejects.toBeInstanceOf(TargaError);
+  ] as const)("rotate, test and replay are never tried again after %s", async (_name, answer) => {
+    for (const call of ONCE) {
+      const mock = new Mock(answer, reply(200, ONCE_ANSWER));
+      await expect(call(mock.client())).rejects.toBeInstanceOf(TargaError);
       expect(mock.requests).toHaveLength(1);
       expect(mock.last.headers).not.toHaveProperty("idempotency-key");
     }
   });
 
-  it("rotate and replay are tried again after rate_limited", async () => {
-    for (const call of ["rotate", "replay"] as const) {
+  it("rotate, test and replay are tried again after rate_limited", async () => {
+    for (const call of ONCE) {
       const mock = new Mock(
         fail("rate_limited", 429, { "Retry-After": "1" }),
         raw(429, "slow down"),
-        reply(200, { url: "u", secret: "whsec_2", queued: 1 }),
+        reply(200, ONCE_ANSWER),
       );
-      await mock.client().webhook[call]();
+      await call(mock.client());
       expect(mock.requests).toHaveLength(3);
     }
   });

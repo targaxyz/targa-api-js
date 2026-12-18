@@ -44,6 +44,8 @@ export type MemoryWindow = "24h" | "7d" | "30d" | "90d";
 export type FeedbackKind = "wrong" | "undone" | "confirmed";
 export type ListKind = "trusted_actors" | "blocked_actors" | "allowed_domains" | "blocked_domains";
 export type OnUnreachable = "allow" | "raise";
+export type OnLimit = "allow" | "raise";
+export type KeyScope = "events" | "manage";
 
 /** A time on the wire is RFC 3339 text. A `Date` is converted. */
 export type Time = string | Date;
@@ -163,10 +165,29 @@ export interface SpaceConfig {
   [key: string]: unknown;
 }
 
+/**
+ * The body of `spaces.update`: only what is sent changes. `null` puts a field
+ * back to its default; a list replaces the one kept.
+ */
+export interface SpaceConfigPatch {
+  tier?: Tier | null;
+  policy?: string | null;
+  settings?: { [K in keyof SettingsPatch]: SettingsPatch[K] | null } | null;
+  staff?: StaffMember[] | null;
+  official_domains?: string[] | null;
+  [key: string]: unknown;
+}
+
+/** One entry of `lists.addMany`. */
+export interface ListEntryInput {
+  value: string;
+  note?: string;
+}
+
 /** The body of `feedback`: name a verdict or a case. */
 export interface FeedbackInput {
   verdict_id?: string;
-  case?: string;
+  case_id?: string;
   kind: FeedbackKind;
   note?: string;
 }
@@ -239,22 +260,48 @@ export interface Verdict {
   mode: Mode | Other;
   tier: Tier | Other;
   ruleset: string;
-  case?: string;
+  /** The case the verdict belongs to. */
+  case_id?: string;
   signals?: Signal[];
   memory: { events: number; reach_hours: number; [key: string]: unknown };
-  /** `spend_limit`, `reader_unavailable`, or `unreachable` on a verdict made locally. */
+  /**
+   * Set when the verdict comes from a lower tier than the space is on.
+   * From the API: `spend_limit`, `no_credit` or `reader_unavailable`.
+   * On a verdict this package made locally (the API never sends these):
+   * `unreachable`, `allowance_exhausted` or `payment_required`.
+   * More values may come.
+   */
   degraded?: string;
+  /**
+   * On a later verdict of an event: the id of the `final: false` verdict the
+   * event's call answered with, which this one finishes.
+   */
+  supersedes?: string;
   events?: CaseEvent[];
   actors?: CaseActor[];
-  created: string;
+  /** When the verdict was made. */
+  created_at: string;
+  /**
+   * `true` on a verdict `check` made locally because it could not get one,
+   * `false` on a verdict the client read from the API. Not enumerable, so not
+   * in JSON; absent on a verdict you parsed yourself, as from a webhook.
+   */
+  readonly isLocal?: boolean;
   [key: string]: unknown;
 }
 
-export interface VerdictPage {
-  verdicts: WithMeta<Verdict>[];
-  next_cursor: string;
+/** One page of a list. Pass `next_cursor` back as `cursor` to read on. */
+export interface Page<T> {
+  data: WithMeta<T>[];
+  /** `null` on the last page. */
+  next_cursor: string | null;
   has_more: boolean;
   [key: string]: unknown;
+}
+
+/** One page of later verdicts. Its `next_cursor` is never `null`: the feed can be tailed. */
+export interface VerdictPage extends Page<Verdict> {
+  next_cursor: string;
 }
 
 export interface Problem {
@@ -265,6 +312,8 @@ export interface Problem {
   detail?: string;
   pointer?: string;
   request_id?: string;
+  /** On `allowance_exhausted`: when the allowance is whole again (RFC 3339). */
+  resets_at?: string;
   [key: string]: unknown;
 }
 
@@ -294,6 +343,45 @@ export interface SettingsView {
   ruleset: string;
   settings: Record<string, ResolvedSetting>;
   idle_checks: string[];
+  [key: string]: unknown;
+}
+
+/** A space: what was set (`config`) and what holds (`resolved`). */
+export interface Space {
+  id: string;
+  config: SpaceConfig;
+  resolved: SettingsView;
+  created_at: string;
+  [key: string]: unknown;
+}
+
+/** A space, as `spaces.list` gives it. `tier` and `policy` are absent when not set. */
+export interface SpaceSummary {
+  id: string;
+  tier?: Tier | Other;
+  policy?: string;
+  created_at: string;
+  [key: string]: unknown;
+}
+
+/** The answer of `key`: what the key that called is. */
+export interface KeyView {
+  project_id: string;
+  /** `true` for a test key. */
+  test: boolean;
+  scope: KeyScope | Other;
+  /** The highest tier the account may use. */
+  max_tier: Tier | Other;
+  limits: {
+    calls_per_second: number;
+    calls_in_progress: number;
+    /** `null` when no daily cap applies. */
+    events_per_day: number | null;
+    [key: string]: unknown;
+  };
+  /** The end of the key, to tell keys apart. */
+  key_hint: string;
+  ruleset: string;
   [key: string]: unknown;
 }
 
@@ -342,6 +430,41 @@ export interface WebhookConfig {
   [key: string]: unknown;
 }
 
+/** The answer of `webhook.get`. It never holds the secret. */
+export interface WebhookView {
+  url: string;
+  created_at: string;
+  secret_rotated_at: string | null;
+  last_success_at: string | null;
+  /** The last delivery that failed; `status` is `null` when nothing answered. */
+  last_failure: { at: string; status: number | null; [key: string]: unknown } | null;
+  /** Deliveries waiting to be sent. */
+  pending: number;
+  [key: string]: unknown;
+}
+
+/** The answer of `webhook.test`: what came back from your address. */
+export interface WebhookTestResult {
+  envelope_id: string;
+  /** Whether the answer was a 2xx. */
+  delivered: boolean;
+  /** `null` when nothing answered. */
+  status: number | null;
+  [key: string]: unknown;
+}
+
+/** The answer of `lists.addMany`: the entries as stored. */
+export interface ListEntries {
+  entries: ListEntry[];
+  [key: string]: unknown;
+}
+
+/** The answer of `lists.removeMany`: how many of the values were there. */
+export interface ListDeleted {
+  deleted: number;
+  [key: string]: unknown;
+}
+
 /** The answer of `webhook.replay`: how many deliveries were queued. */
 export interface ReplayQueued {
   queued: number;
@@ -355,19 +478,40 @@ export interface Health {
   [key: string]: unknown;
 }
 
-export interface WebhookEnvelope {
+/** A delivery that carries a later verdict. */
+export interface VerdictCreatedEnvelope {
   id: string;
-  type: string;
-  created: string;
+  type: "verdict.created";
+  /** When the verdict was first queued (RFC 3339), the same on every retry. */
+  timestamp: string;
+  /**
+   * The verdict's place in the feed: `laterVerdicts` and `webhook.replay`
+   * with it give the verdicts after this one.
+   */
+  cursor: string;
   data: Verdict;
   [key: string]: unknown;
 }
 
+/** The delivery `webhook.test` sends. */
+export interface WebhookTestEnvelope {
+  id: string;
+  type: "webhook.test";
+  timestamp: string;
+  data: { url: string; [key: string]: unknown };
+  [key: string]: unknown;
+}
+
+/**
+ * What a delivery carries. More types may come: `verify` passes one it does
+ * not know through as it came, so give your code a branch for it.
+ */
+export type WebhookEnvelope = VerdictCreatedEnvelope | WebhookTestEnvelope;
+
 /** A stored event, as one line of an export. */
 export interface StoredEvent {
   id: string;
-  /** The actor's id. */
-  actor: string;
+  actor_id: string;
   time: string;
   kind: EventKind | Other;
   /** `null` for events without text, or once it has left memory. */
@@ -376,6 +520,6 @@ export interface StoredEvent {
   thread?: string | null;
   level?: Level;
   category?: Category;
-  case?: string | null;
+  case_id?: string | null;
   [key: string]: unknown;
 }

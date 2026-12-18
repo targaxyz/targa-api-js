@@ -6,28 +6,39 @@ import { Targa, verify } from "../src/index";
 /** operationId in openapi.yaml -> the method, as a path from the client. */
 const METHODS: Record<string, string | null> = {
   getHealth: "health",
+  getKey: "key",
   sendEvent: "check",
   sendEventBatch: "batch",
+  listLaterVerdicts: "laterVerdicts",
+  getVerdict: "getVerdict",
+  getEventVerdict: "events.verdict",
   deleteEvent: "events.delete",
-  listVerdicts: "verdicts",
   sendFeedback: "feedback",
+  listSpaces: "spaces.list",
+  getSpace: "spaces.get",
   putSpace: "spaces.set",
+  patchSpace: "spaces.update",
   deleteSpace: "spaces.delete",
-  getSpaceSettings: "spaces.settings",
   exportSpace: "spaces.export",
   deleteActor: "actors.delete",
   listPolicies: "policies.list",
+  getPolicy: "policies.get",
   putPolicy: "policies.set",
   deletePolicy: "policies.delete",
   listEntries: "lists.list",
   putListEntry: "lists.add",
   deleteListEntry: "lists.remove",
+  addListEntries: "lists.addMany",
+  removeListEntries: "lists.removeMany",
   getUsage: "usage",
+  getWebhook: "webhook.get",
   putWebhook: "webhook.set",
   deleteWebhook: "webhook.delete",
   rotateWebhookSecret: "webhook.rotate",
+  testWebhook: "webhook.test",
   replayWebhook: "webhook.replay",
   receiveVerdict: null, // a webhook Targa sends: `verify` reads it
+  receiveWebhookTest: null, // the delivery `webhook.test` sends: `verify` reads it too
 };
 
 const SPEC =

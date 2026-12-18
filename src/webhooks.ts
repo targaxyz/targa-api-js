@@ -1,5 +1,11 @@
 import { parseObject, WebhookVerificationError } from "./errors";
-import type { CaseActor, CaseEvent, Verdict, WebhookEnvelope } from "./types";
+import type {
+  CaseActor,
+  CaseEvent,
+  Verdict,
+  WebhookEnvelope,
+  WebhookTestEnvelope,
+} from "./types";
 
 const SECRET_PREFIX = "whsec_";
 /** Seconds a delivery's timestamp may be off. */
@@ -84,6 +90,11 @@ export async function sign(
  * Checks a delivery and returns its envelope, or throws
  * `WebhookVerificationError`.
  *
+ * The envelope's `type` says what `data` is: a verdict for
+ * `verdict.created` (with its `cursor` in the feed), the address for
+ * `webhook.test`. An envelope of a type this version does not know is
+ * returned as it came.
+ *
  * `secret` is one secret or several (during a rotation). `rawBody` is the
  * body exactly as received. Signatures are compared in constant time.
  */
@@ -150,12 +161,15 @@ export type ConversationVerdictHandler = (
   events: CaseEvent[],
   actors: CaseActor[],
 ) => unknown;
+/** Gets the `webhook.test` envelope; `envelope.data.url` is the address tested. */
+export type TestHandler = (envelope: WebhookTestEnvelope) => unknown;
 
 /**
  * Routes verified deliveries to handlers.
  *
  * The event handler gets the verdict; the conversation handler gets the
- * verdict, its events and its actors. `dispatch` resolves to what the
+ * verdict, its events and its actors; the test handler gets the envelope
+ * `webhook.test` sent. `dispatch` resolves to what the
  * handler returned, or `undefined` when no handler applies.
  */
 export class WebhookDispatcher {
@@ -163,6 +177,7 @@ export class WebhookDispatcher {
   readonly tolerance: number;
   private eventHandler?: EventVerdictHandler;
   private conversationHandler?: ConversationVerdictHandler;
+  private testHandler?: TestHandler;
 
   constructor(secret: string | readonly string[] = [], options: { tolerance?: number } = {}) {
     this.secret = secret;
@@ -179,11 +194,20 @@ export class WebhookDispatcher {
     return this;
   }
 
+  /** Called for the delivery `webhook.test` sends. */
+  onTest(handler: TestHandler): this {
+    this.testHandler = handler;
+    return this;
+  }
+
   /**
    * Calls the handler for an envelope that was already verified. A type or
    * scope this version does not know is ignored.
    */
   async dispatch(envelope: { type?: unknown; data?: unknown }): Promise<unknown> {
+    if (envelope.type === "webhook.test") {
+      return this.testHandler?.(envelope as WebhookTestEnvelope);
+    }
     const verdict = envelope.data as Verdict | undefined;
     if (envelope.type !== "verdict.created" || typeof verdict !== "object" || verdict === null) {
       return undefined;

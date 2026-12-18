@@ -18,7 +18,7 @@ export const VERDICT = {
   tier: "rules",
   ruleset: "2027.02.1",
   memory: { events: 0, reach_hours: 0 },
-  created: "2027-02-01T10:00:00Z",
+  created_at: "2027-02-01T10:00:00Z",
 } as const;
 
 const { event_id: _event, actor_id: _actor, ...shared } = VERDICT;
@@ -26,7 +26,7 @@ export const CONVERSATION = {
   ...shared,
   id: "vd_2",
   scope: "conversation",
-  case: "cs_1",
+  case_id: "cs_1",
   events: [
     { id: "e1", part: "part", recommended: "remove" },
     { id: "e2", part: "bystander", recommended: "allow" },

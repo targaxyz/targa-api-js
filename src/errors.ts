@@ -71,27 +71,56 @@ export class APIError extends TargaError implements APIErrorFields {
 
 /** `unauthorized`: no key, or a key that does not exist or was revoked. */
 export class AuthenticationError extends APIError {}
-/** `forbidden` or `level_required`: the key may not do this. */
+/** `forbidden`: the key may not do this. */
 export class PermissionDeniedError extends APIError {}
+/** `tier_required`: a setting, a tier or a mode the account's tier does not have. */
+export class TierRequiredError extends PermissionDeniedError {}
 /** `not_found`: the thing named does not exist. */
 export class NotFoundError extends APIError {}
 /** `rate_limited`: too many calls per second or in progress. */
 export class RateLimitedError extends APIError {}
-/** `allowance_exhausted`: the free allowance is used up. */
-export class AllowanceExhaustedError extends APIError {}
-/** `spend_limit_reached`: the limit the customer set is reached. */
-export class SpendLimitReachedError extends APIError {}
+/** `allowance_exhausted`: the free allowance for the day or the month is used up. */
+export class AllowanceExhaustedError extends APIError {
+  /** When the allowance is whole again, when the answer said so. */
+  get resetsAt(): Date | undefined {
+    const at = typeof this.body.resets_at === "string" ? new Date(this.body.resets_at) : null;
+    return at === null || Number.isNaN(at.getTime()) ? undefined : at;
+  }
+}
 /** `payment_required`: no credit left. */
 export class PaymentRequiredError extends APIError {}
 /** 400: `invalid_request` or `time_out_of_range`. Fix the request; never retried. */
 export class BadRequestError extends APIError {}
-/** 409: `idempotency_conflict`, the idempotency key was used with a different request. */
+/**
+ * 409: what the call collides with. On its own: `idempotency_conflict`, the
+ * idempotency key was used with a different request.
+ */
 export class ConflictError extends APIError {}
 /**
  * 409 `idempotency_in_progress`: a call with the same idempotency key is still
  * running. Retried like a 503, after `Retry-After`.
  */
 export class IdempotencyInProgressError extends ConflictError {}
+/**
+ * 409 `event_in_progress`: the first call for this event is still running.
+ * Retried after `Retry-After`; `check` never fails open on it.
+ */
+export class EventInProgressError extends ConflictError {}
+/**
+ * 409 `event_id_conflict`: the event id was used before in the space with a
+ * different body. Never retried.
+ */
+export class EventIdConflictError extends ConflictError {}
+/**
+ * 409 `space_deleting`: the space is being deleted. Retried after
+ * `Retry-After`; `check` never fails open on it.
+ */
+export class SpaceDeletingError extends ConflictError {}
+/**
+ * 409 `space_deleted`: an event for a space deleted in the last 24 hours.
+ * Never retried: set or update the space to open it again.
+ */
+export class SpaceDeletedError extends ConflictError {}
 /** 413: `text_too_long`, `batch_too_large` or `body_too_large`. */
 export class PayloadTooLargeError extends APIError {}
 /** A 5xx answer. Safe to retry. */
@@ -108,16 +137,19 @@ type ErrorClass = new (message: string, fields: APIErrorFields) => APIError;
 const BY_CODE = new Map<string | null, ErrorClass>([
   ["unauthorized", AuthenticationError],
   ["forbidden", PermissionDeniedError],
-  ["level_required", PermissionDeniedError],
+  ["tier_required", TierRequiredError],
   ["not_found", NotFoundError],
   ["rate_limited", RateLimitedError],
   ["allowance_exhausted", AllowanceExhaustedError],
-  ["spend_limit_reached", SpendLimitReachedError],
   ["payment_required", PaymentRequiredError],
   ["invalid_request", BadRequestError],
   ["time_out_of_range", BadRequestError],
   ["idempotency_conflict", ConflictError],
   ["idempotency_in_progress", IdempotencyInProgressError],
+  ["event_in_progress", EventInProgressError],
+  ["event_id_conflict", EventIdConflictError],
+  ["space_deleting", SpaceDeletingError],
+  ["space_deleted", SpaceDeletedError],
   ["text_too_long", PayloadTooLargeError],
   ["batch_too_large", PayloadTooLargeError],
   ["body_too_large", PayloadTooLargeError],

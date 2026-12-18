@@ -1,12 +1,16 @@
 import {
+  AllowanceExhaustedError,
   APIConnectionError,
   APIError,
   APITimeoutError,
   errorFromResponse,
+  EventInProgressError,
   IdempotencyInProgressError,
   parseObject,
+  PaymentRequiredError,
   RateLimitedError,
   ServerError,
+  SpaceDeletingError,
   type TargaError,
   UnexpectedResponseError,
 } from "./errors";
@@ -16,20 +20,31 @@ import type {
   EventInput,
   FeedbackInput,
   Health,
+  KeyView,
+  ListDeleted,
+  ListEntries,
   ListEntry,
+  ListEntryInput,
   ListKind,
+  OnLimit,
   OnUnreachable,
+  Page,
   Policy,
   ReplayQueued,
   ResponseMeta,
   SettingsPatch,
-  SettingsView,
+  Space,
   SpaceConfig,
+  SpaceConfigPatch,
+  SpaceSummary,
   StoredEvent,
+  Time,
   Usage,
   Verdict,
   VerdictPage,
   WebhookConfig,
+  WebhookTestResult,
+  WebhookView,
   WithMeta,
 } from "./types";
 import { VERSION } from "./version";
@@ -45,6 +60,8 @@ const MAX_BACKOFF_MS = 8000;
 export const MAX_RETRY_AFTER_MS = 30_000;
 /** Milliseconds one try of `batch` may take by default: 1000 events may take the server 30 s. */
 export const BATCH_TIMEOUT_MS = 60_000;
+/** Milliseconds one try of `spaces.delete` may take by default: a delete may hold its call a minute. */
+export const SPACE_DELETE_TIMEOUT_MS = 90_000;
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
 
@@ -54,8 +71,9 @@ export interface TargaOptions {
   /** Milliseconds one try may take. Default 2000. */
   timeoutMs?: number;
   /**
-   * Tries after the first, on network errors, `rate_limited`,
-   * `idempotency_in_progress` and 5xx. Default 2.
+   * Tries after the first, on network errors, `rate_limited`, 5xx and the
+   * 409s that pass by themselves (`idempotency_in_progress`,
+   * `event_in_progress`, `space_deleting`). Default 2.
    */
   maxRetries?: number;
   /**
@@ -65,12 +83,28 @@ export interface TargaOptions {
   maxRetryAfterMs?: number;
   /**
    * What `check` does when Targa cannot be reached. `"allow"` (the default)
-   * resolves to a green verdict marked `degraded: "unreachable"`; `"raise"` rejects.
+   * resolves to a local green verdict marked `degraded: "unreachable"`;
+   * `"raise"` rejects.
    */
   onUnreachable?: OnUnreachable;
-  /** Called with the error and the event each time `check` fails open: log or count it. */
+  /**
+   * What `check` does when the free allowance is used up
+   * (`allowance_exhausted`) or no credit is left (`payment_required`).
+   * `"allow"` (the default) resolves to a local green verdict marked
+   * `degraded: "allowance_exhausted"` or `"payment_required"`; `"raise"`
+   * rejects. `check` takes it per call too.
+   */
+  onLimit?: OnLimit;
+  /**
+   * Called with the error and the event each time `check` fails open: log or
+   * count it. An `AllowanceExhaustedError` says when the allowance is whole
+   * again in `resetsAt`.
+   */
   onFailOpen?: (error: TargaError, event: Record<string, unknown>) => void;
-  /** Pin a ruleset (`Targa-Ruleset`). */
+  /**
+   * Sent as `Targa-Ruleset`. One ruleset runs at a time, so any value but
+   * the one in force is refused.
+   */
   ruleset?: string;
   /** The `fetch` to use. Default: the global one. */
   fetch?: FetchLike;
@@ -86,7 +120,29 @@ export interface RequestOptions {
   maxRetries?: number;
 }
 
-/** Options of a `PUT`, `DELETE` or `feedback` call. */
+/** Options of `check`. */
+export interface CheckOptions extends RequestOptions {
+  /** Overrides the client's `onLimit` for this call. */
+  onLimit?: OnLimit;
+}
+
+/** Options of a call that reads a list. */
+export interface ListOptions extends RequestOptions {
+  /** Where to start: the `cursor` of a pager, or a page's `next_cursor`. */
+  cursor?: string | null;
+  /** The page size, 1 to 500. The API's default is 100. */
+  limit?: number;
+}
+
+/** Options of `laterVerdicts` and `iterLaterVerdicts`. */
+export interface LaterVerdictsOptions extends ListOptions {
+  /** Keep to one space's verdicts. */
+  space?: string;
+  /** Keep to one event's verdicts. Needs `space`. */
+  eventId?: string;
+}
+
+/** Options of a `PUT`, `PATCH`, `DELETE` or `feedback` call. */
 export interface IdempotentOptions extends RequestOptions {
   /**
    * The `Idempotency-Key`, 1 to 255 characters. Default: a new UUID per call,
@@ -165,6 +221,19 @@ function withMeta<T extends object>(value: T, meta: ResponseMeta): WithMeta<T> {
   return Object.defineProperty(value, "meta", { value: meta, enumerable: false }) as WithMeta<T>;
 }
 
+/** Marks a verdict as read from the API (or made locally) and gives it its headers. */
+function asVerdict(verdict: Verdict, meta: ResponseMeta, isLocal = false): WithMeta<Verdict> {
+  Object.defineProperty(verdict, "isLocal", { value: isLocal, enumerable: false });
+  return withMeta(verdict, meta);
+}
+
+function allowOrRaise<T extends string>(name: string, value: T): T {
+  if (value !== "allow" && value !== "raise") {
+    throw new TypeError(`${name} is "allow" or "raise"`);
+  }
+  return value;
+}
+
 function seg(value: string): string {
   return encodeURIComponent(value);
 }
@@ -192,8 +261,16 @@ export function buildEvent(input: EventInput): Record<string, unknown> {
   return body;
 }
 
-/** The verdict returned when Targa cannot be reached and the client fails open. */
-function localVerdict(event: Record<string, unknown>): WithMeta<Verdict> {
+type LocalDegraded = "unreachable" | "allowance_exhausted" | "payment_required";
+
+const LOCAL_REASONS: Record<LocalDegraded, string> = {
+  unreachable: "Targa could not be reached, so the event was allowed.",
+  allowance_exhausted: "The free allowance is used up, so the event was allowed unread.",
+  payment_required: "No credit is left, so the event was allowed unread.",
+};
+
+/** The verdict `check` makes itself when it fails open: green, not final, marked local. */
+function localVerdict(event: Record<string, unknown>, degraded: LocalDegraded): WithMeta<Verdict> {
   const verdict: Verdict = {
     id: "local",
     scope: "event",
@@ -203,21 +280,17 @@ function localVerdict(event: Record<string, unknown>): WithMeta<Verdict> {
     level: "green",
     confidence: "low",
     recommended: "allow",
-    reason: {
-      category: "none",
-      basis: "targa",
-      text: "Targa could not be reached, so the event was allowed.",
-    },
+    reason: { category: "none", basis: "targa", text: LOCAL_REASONS[degraded] },
     automated: true,
-    final: true,
+    final: false,
     mode: "live",
     tier: "rules",
     ruleset: "local",
     memory: { events: 0, reach_hours: 0 },
-    degraded: "unreachable",
-    created: new Date().toISOString(),
+    degraded,
+    created_at: new Date().toISOString(),
   };
-  return withMeta(verdict, LOCAL_META);
+  return asVerdict(verdict, LOCAL_META, true);
 }
 
 function rateLimited(error: TargaError): boolean {
@@ -228,16 +301,33 @@ function rateLimited(error: TargaError): boolean {
 }
 
 /**
- * Network errors, 5xx, `rate_limited` and `idempotency_in_progress` are tried
- * again; nothing else is.
+ * Network errors, 5xx, `rate_limited` and the 409s that pass by themselves
+ * (`idempotency_in_progress`, `event_in_progress`, `space_deleting`) are
+ * tried again; nothing else is.
  */
 function shouldRetry(error: TargaError): boolean {
   return (
     error instanceof APIConnectionError ||
     error instanceof ServerError ||
     error instanceof IdempotencyInProgressError ||
+    error instanceof EventInProgressError ||
+    error instanceof SpaceDeletingError ||
     rateLimited(error)
   );
+}
+
+/** What `check` marks its local verdict with after this error; `null` when it must reject. */
+function failOpenAs(
+  error: unknown,
+  onUnreachable: OnUnreachable,
+  onLimit: OnLimit,
+): LocalDegraded | null {
+  if (error instanceof APIConnectionError || error instanceof ServerError) {
+    return onUnreachable === "allow" ? "unreachable" : null;
+  }
+  if (onLimit !== "allow") return null;
+  if (error instanceof AllowanceExhaustedError) return "allowance_exhausted";
+  return error instanceof PaymentRequiredError ? "payment_required" : null;
 }
 
 /** For `batch`: a try that timed out may still be running on the server. */
@@ -347,6 +437,7 @@ export class Targa {
   readonly maxRetries: number;
   readonly maxRetryAfterMs: number;
   readonly onUnreachable: OnUnreachable;
+  readonly onLimit: OnLimit;
   readonly onFailOpen: TargaOptions["onFailOpen"];
   readonly ruleset: string | undefined;
 
@@ -363,10 +454,8 @@ export class Targa {
 
   constructor(apiKey: string, options: TargaOptions = {}) {
     if (!apiKey) throw new TypeError("an API key is needed");
-    const onUnreachable = options.onUnreachable ?? "allow";
-    if (onUnreachable !== "allow" && onUnreachable !== "raise") {
-      throw new TypeError('onUnreachable is "allow" or "raise"');
-    }
+    const onUnreachable = allowOrRaise("onUnreachable", options.onUnreachable ?? "allow");
+    const onLimit = allowOrRaise("onLimit", options.onLimit ?? "allow");
     const maxRetries = retries(options.maxRetries ?? 2);
     const fetchFn = options.fetch ?? globalThis.fetch;
 
@@ -382,6 +471,7 @@ export class Targa {
       options.maxRetryAfterMs ?? MAX_RETRY_AFTER_MS,
     );
     this.onUnreachable = onUnreachable;
+    this.onLimit = onLimit;
     this.onFailOpen = options.onFailOpen;
     this.ruleset = options.ruleset;
 
@@ -422,7 +512,12 @@ export class Targa {
     };
     if (options.body !== undefined) headers["Content-Type"] = "application/json";
     if (this.ruleset) headers["Targa-Ruleset"] = this.ruleset;
-    if (method === "PUT" || method === "DELETE" || path === "/v1/feedback") {
+    if (
+      method === "PUT" ||
+      method === "PATCH" ||
+      method === "DELETE" ||
+      path === "/v1/feedback"
+    ) {
       // Made once and reused on every retry.
       headers["Idempotency-Key"] = call.idempotencyKey ?? crypto.randomUUID();
     }
@@ -484,6 +579,38 @@ export class Targa {
     return decode<T>(await this.send(method, path, options), options.required);
   }
 
+  /** A call that answers with one verdict. @internal */
+  async verdictOf(path: string, options: RequestOptions): Promise<WithMeta<Verdict>> {
+    const verdict = await this.json<Verdict>("GET", path, {
+      call: this.call(options),
+      required: VERDICT_FIELDS,
+    });
+    return asVerdict(verdict, verdict.meta);
+  }
+
+  /** One page of a list, each item with the headers of the page. @internal */
+  async page<T extends object>(
+    path: string,
+    query: SendOptions["query"],
+    options: RequestOptions,
+  ): Promise<WithMeta<Page<T>>> {
+    const page = await this.json<Page<T>>("GET", path, {
+      query,
+      call: this.call(options),
+      required: ["data", "has_more"],
+    });
+    for (const item of page.data) withMeta(item, page.meta);
+    return page;
+  }
+
+  /** A pager over a list that ends: its cursor is `null` after the last page. @internal */
+  pager<T extends object>(path: string, options: ListOptions): Pager<WithMeta<T>> {
+    return new Pager<WithMeta<T>>(
+      (cursor) => this.page<T>(path, { cursor, limit: options.limit }, options),
+      options.cursor,
+    );
+  }
+
   /** A call that answers with no body. @internal */
   async empty(method: string, path: string, options: SendOptions): Promise<ResponseMeta> {
     return (await this.send(method, path, options)).meta;
@@ -491,24 +618,38 @@ export class Targa {
 
   // -- events and verdicts ----------------------------------------------------
 
+  /** What the key that calls is: its project, scope, tier, limits and ruleset (`GET /v1/key`). */
+  async key(options: RequestOptions = {}): Promise<WithMeta<KeyView>> {
+    return this.json<KeyView>("GET", "/v1/key", {
+      call: this.call(options),
+      required: ["project_id", "scope"],
+    });
+  }
+
   /**
    * Sends one event and resolves to its verdict (`POST /v1/events`).
    * `kind` defaults to `"message"` and `time` to now.
+   *
+   * When Targa cannot be reached, or the free allowance or the credit is used
+   * up, it resolves to a local verdict instead (see `onUnreachable` and
+   * `onLimit`): green, `isLocal: true`, `final: false`, and `degraded` says why.
    */
-  async check(event: EventInput, options: RequestOptions = {}): Promise<WithMeta<Verdict>> {
+  async check(event: EventInput, options: CheckOptions = {}): Promise<WithMeta<Verdict>> {
     const body = buildEvent(event);
+    const onLimit = allowOrRaise("onLimit", options.onLimit ?? this.onLimit);
     const waitMs = (body.options as { wait_ms?: number } | undefined)?.wait_ms ?? 0;
     const call = this.call(options, { extraTimeoutMs: waitMs });
     let answer: Answer;
     try {
       answer = await this.send("POST", "/v1/events", { body, call });
     } catch (error) {
-      const unreachable = error instanceof APIConnectionError || error instanceof ServerError;
-      if (!unreachable || this.onUnreachable !== "allow") throw error;
-      this.onFailOpen?.(error, body);
-      return localVerdict(body);
+      const degraded = failOpenAs(error, this.onUnreachable, onLimit);
+      if (degraded === null) throw error;
+      this.onFailOpen?.(error as TargaError, body);
+      return localVerdict(body, degraded);
     }
-    return decode<Verdict>(answer, ["id", "level", "recommended"]);
+    const verdict = decode<Verdict>(answer, VERDICT_FIELDS);
+    return asVerdict(verdict, verdict.meta);
   }
 
   /**
@@ -535,22 +676,33 @@ export class Targa {
       required: ["results"],
     });
     for (const result of batch.results) {
-      if (result.verdict) withMeta(result.verdict, batch.meta);
+      if (result.verdict) asVerdict(result.verdict, batch.meta);
     }
     return batch;
   }
 
-  /** One page of later verdicts, oldest first (`GET /v1/verdicts`). */
-  async verdicts(
-    options: { cursor?: string | null; limit?: number } & RequestOptions = {},
-  ): Promise<WithMeta<VerdictPage>> {
-    const page = await this.json<VerdictPage>("GET", "/v1/verdicts", {
-      query: { cursor: options.cursor, limit: options.limit ?? 100 },
-      call: this.call(options),
-      required: ["verdicts"],
-    });
-    for (const verdict of page.verdicts) withMeta(verdict, page.meta);
-    return page;
+  /**
+   * One page of later verdicts, oldest first (`GET /v1/verdicts`): those that
+   * were not the direct answer of a call. `space` keeps to one space, and
+   * `eventId` (with `space`) to one event. The page's `next_cursor` is never
+   * `null`: pass it back to read on, also after an empty page.
+   */
+  async laterVerdicts(options: LaterVerdictsOptions = {}): Promise<WithMeta<VerdictPage>> {
+    if (options.eventId !== undefined && options.space === undefined) {
+      throw new TypeError("eventId needs space");
+    }
+    const page = await this.page<Verdict>(
+      "/v1/verdicts",
+      {
+        cursor: options.cursor,
+        limit: options.limit ?? 100,
+        space: options.space,
+        event_id: options.eventId,
+      },
+      options,
+    );
+    for (const verdict of page.data) asVerdict(verdict, page.meta);
+    return page as WithMeta<VerdictPage>;
   }
 
   /**
@@ -559,21 +711,28 @@ export class Targa {
    * the loop and pass it back to read on without reading a verdict twice.
    *
    * ```ts
-   * const pager = targa.iterVerdicts({ cursor: saved });
+   * const pager = targa.iterLaterVerdicts({ cursor: saved });
    * for await (const verdict of pager) handle(verdict);
    * saved = pager.cursor;
    * ```
    */
-  iterVerdicts(
-    options: { cursor?: string | null; limit?: number } & RequestOptions = {},
-  ): VerdictPager {
-    return new VerdictPager(this, options);
+  iterLaterVerdicts(options: LaterVerdictsOptions = {}): Pager<WithMeta<Verdict>> {
+    return new Pager(
+      (cursor) => this.laterVerdicts({ ...options, cursor }),
+      options.cursor,
+      true,
+    );
+  }
+
+  /** Any verdict kept, direct or later, by its id (`GET /v1/verdicts/{id}`). */
+  async getVerdict(id: string, options: RequestOptions = {}): Promise<WithMeta<Verdict>> {
+    return this.verdictOf(`/v1/verdicts/${seg(id)}`, options);
   }
 
   /** Says something about a verdict or a case (`POST /v1/feedback`). */
   async feedback(feedback: FeedbackInput, options: IdempotentOptions = {}): Promise<ResponseMeta> {
-    if (feedback.verdict_id === undefined && feedback.case === undefined) {
-      throw new TypeError("feedback needs a verdict_id or a case");
+    if (feedback.verdict_id === undefined && feedback.case_id === undefined) {
+      throw new TypeError("feedback needs a verdict_id or a case_id");
     }
     return this.empty("POST", "/v1/feedback", { body: feedback, call: this.call(options) });
   }
@@ -584,7 +743,7 @@ export class Targa {
     note?: string,
     options: IdempotentOptions = {},
   ): Promise<ResponseMeta> {
-    return this.feedback({ case: caseId, kind: "undone", note }, options);
+    return this.feedback({ case_id: caseId, kind: "undone", note }, options);
   }
 
   /** A month of use; `period` is `YYYY-MM` (`GET /v1/usage`). */
@@ -605,6 +764,9 @@ export class Targa {
   }
 }
 
+/** The fields an answer must have to be a verdict. */
+const VERDICT_FIELDS = ["id", "level", "recommended"];
+
 /**
  * Parses a JSON object answer. Anything else rejects with
  * `UnexpectedResponseError`: another content type, a body that is not a JSON
@@ -624,26 +786,35 @@ function decode<T extends object>(answer: Answer, required: string[]): WithMeta<
 }
 
 /**
- * Pages through a list, one item at a time. `cursor` is where to start next
- * time: it moves on once every item of a page has been taken.
+ * Pages through a list, one item at a time (`for await`). `cursor` is where
+ * to start next time: it moves on once every item of a page has been taken.
+ * After the last page it is `null`, except on the feed of later verdicts,
+ * which can be tailed: there it stays where the feed ended.
  */
-abstract class Pager<T> implements AsyncIterableIterator<T> {
+export class Pager<T> implements AsyncIterableIterator<T> {
   /** Pass this back to read on from here. */
   cursor: string | null;
-  /** Whether the cursor goes back to `null` after the last page. */
-  protected resetAtEnd = false;
+  readonly #page: (
+    cursor: string | null,
+  ) => Promise<{ data: T[]; next_cursor?: string | null; has_more?: boolean }>;
+  readonly #tailable: boolean;
   #items: T[] = [];
   #next: string | null = null;
   #fetched = false;
   #done = false;
 
-  constructor(cursor: string | null | undefined) {
+  /** @internal */
+  constructor(
+    page: (
+      cursor: string | null,
+    ) => Promise<{ data: T[]; next_cursor?: string | null; has_more?: boolean }>,
+    cursor?: string | null,
+    tailable = false,
+  ) {
+    this.#page = page;
     this.cursor = cursor ?? null;
+    this.#tailable = tailable;
   }
-
-  protected abstract page(
-    cursor: string | null,
-  ): Promise<{ items: T[]; next: string | null; more: boolean }>;
 
   [Symbol.asyncIterator](): this {
     return this;
@@ -653,72 +824,23 @@ abstract class Pager<T> implements AsyncIterableIterator<T> {
     while (this.#items.length === 0) {
       if (this.#fetched) {
         this.#fetched = false;
-        if (this.#next !== null || this.resetAtEnd) this.cursor = this.#next;
+        // A feed that can be tailed keeps its place when a page names none.
+        if (this.#next !== null || !this.#tailable) this.cursor = this.#next;
       }
       if (this.#done) return { done: true, value: undefined };
-      const { items, next, more } = await this.page(this.cursor);
+      const page = await this.#page(this.cursor);
       this.#fetched = true;
-      this.#items.push(...items);
-      this.#next = next;
+      this.#items.push(...page.data);
+      this.#next = page.next_cursor || null;
       // A page that says more are waiting but gives no cursor would loop.
-      this.#done = !(more && next);
+      this.#done = !(page.has_more === true && this.#next);
     }
     return { done: false, value: this.#items.shift() as T };
   }
 }
 
-/** What `iterVerdicts` returns: later verdicts, with the `cursor` to resume from. */
-export class VerdictPager extends Pager<WithMeta<Verdict>> {
-  readonly #client: Targa;
-  readonly #options: { limit?: number } & RequestOptions;
-
-  constructor(client: Targa, options: { cursor?: string | null; limit?: number } & RequestOptions) {
-    super(options.cursor);
-    this.#client = client;
-    this.#options = options;
-  }
-
-  protected async page(cursor: string | null) {
-    const page = await this.#client.verdicts({ ...this.#options, cursor });
-    return { items: page.verdicts, next: page.next_cursor ?? null, more: page.has_more === true };
-  }
-}
-
-/**
- * What `lists.list` returns: the entries, with the `cursor` to resume from
- * (`null` once the last page has been read).
- */
-export class ListPager extends Pager<WithMeta<ListEntry>> {
-  protected override resetAtEnd = true;
-  readonly #client: Targa;
-  readonly #kind: ListKind;
-  readonly #options: { limit?: number } & RequestOptions;
-
-  constructor(
-    client: Targa,
-    kind: ListKind,
-    options: { cursor?: string | null; limit?: number } & RequestOptions,
-  ) {
-    super(options.cursor);
-    this.#client = client;
-    this.#kind = kind;
-    this.#options = options;
-  }
-
-  protected async page(cursor: string | null) {
-    const page = await this.#client.json<{ entries: ListEntry[]; next_cursor?: string | null }>(
-      "GET",
-      `/v1/lists/${seg(this.#kind)}`,
-      {
-        query: { cursor, limit: this.#options.limit },
-        call: this.#client.call(this.#options),
-        required: ["entries"],
-      },
-    );
-    const next = page.next_cursor || null;
-    return { items: page.entries.map((entry) => withMeta(entry, page.meta)), next, more: !!next };
-  }
-}
+/** The fields an answer must have to be a space. */
+const SPACE_FIELDS = ["id", "resolved"];
 
 /** Calls about spaces: `targa.spaces`. */
 export class Spaces {
@@ -727,37 +849,76 @@ export class Spaces {
     this.#client = client;
   }
 
-  /** Sets a space's level, policy, overrides and staff (`PUT /v1/spaces/{id}`). */
-  async set(
-    id: string,
-    config: SpaceConfig,
-    options: IdempotentOptions = {},
-  ): Promise<WithMeta<SettingsView>> {
-    return this.#client.json<SettingsView>("PUT", `/v1/spaces/${seg(id)}`, {
-      body: config,
-      call: this.#client.call(options),
-      required: ["space_id"],
-    });
+  /**
+   * Every space of the project, in order of id, page after page
+   * (`GET /v1/spaces`). `limit` is the page size.
+   */
+  list(options: ListOptions = {}): Pager<WithMeta<SpaceSummary>> {
+    return this.#client.pager<SpaceSummary>("/v1/spaces", options);
   }
 
-  /** The settings in force (`GET /v1/spaces/{id}/settings`). */
-  async settings(id: string, options: RequestOptions = {}): Promise<WithMeta<SettingsView>> {
-    return this.#client.json<SettingsView>("GET", `/v1/spaces/${seg(id)}/settings`, {
+  /**
+   * One space: what was set (`config`) and the settings in force
+   * (`resolved`) (`GET /v1/spaces/{id}`).
+   */
+  async get(id: string, options: RequestOptions = {}): Promise<WithMeta<Space>> {
+    return this.#client.json<Space>("GET", `/v1/spaces/${seg(id)}`, {
       call: this.#client.call(options),
-      required: ["space_id"],
-    });
-  }
-
-  /** Erases the space's memory and settings (`DELETE /v1/spaces/{id}`). */
-  async delete(id: string, options: IdempotentOptions = {}): Promise<ResponseMeta> {
-    return this.#client.empty("DELETE", `/v1/spaces/${seg(id)}`, {
-      call: this.#client.call(options),
+      required: SPACE_FIELDS,
     });
   }
 
   /**
-   * Every stored event of the space, one at a time
-   * (`GET /v1/spaces/{id}/export`, read as a stream). `timeoutMs` also bounds
+   * Sets a space's tier, policy, overrides and staff (`PUT /v1/spaces/{id}`).
+   * Replaces the whole configuration: what is left out goes back to its default.
+   */
+  async set(
+    id: string,
+    config: SpaceConfig,
+    options: IdempotentOptions = {},
+  ): Promise<WithMeta<Space>> {
+    return this.#client.json<Space>("PUT", `/v1/spaces/${seg(id)}`, {
+      body: config,
+      call: this.#client.call(options),
+      required: SPACE_FIELDS,
+    });
+  }
+
+  /**
+   * Changes only what is sent (`PATCH /v1/spaces/{id}`). A field sent as
+   * `null` goes back to its default; a field left out stays. A list (`staff`,
+   * `official_domains`, `settings.content_rules`) replaces the one kept.
+   */
+  async update(
+    id: string,
+    patch: SpaceConfigPatch,
+    options: IdempotentOptions = {},
+  ): Promise<WithMeta<Space>> {
+    return this.#client.json<Space>("PATCH", `/v1/spaces/${seg(id)}`, {
+      body: patch,
+      call: this.#client.call(options),
+      required: SPACE_FIELDS,
+    });
+  }
+
+  /**
+   * Erases the space's memory, verdicts and settings (`DELETE /v1/spaces/{id}`).
+   * The delete waits for the work under way in the space, up to a minute, so
+   * a try may take `SPACE_DELETE_TIMEOUT_MS` (90 s) or the client's timeout,
+   * whichever is longer. For 24 hours after, events for the id are refused
+   * with `SpaceDeletedError`, unless you set or update the space again.
+   */
+  async delete(id: string, options: IdempotentOptions = {}): Promise<ResponseMeta> {
+    return this.#client.empty("DELETE", `/v1/spaces/${seg(id)}`, {
+      call: this.#client.call(options, {
+        defaultTimeoutMs: Math.max(this.#client.timeoutMs, SPACE_DELETE_TIMEOUT_MS),
+      }),
+    });
+  }
+
+  /**
+   * Every stored event of the space, one at a time, in order of event time
+   * (`GET /v1/spaces/{id}/export`, read as a stream, line by line as it arrives). `timeoutMs` also bounds
    * each wait for more of the stream: a stream that stalls longer rejects
    * with `APITimeoutError`.
    */
@@ -840,10 +1001,21 @@ export class Events {
     this.#client = client;
   }
 
-  /** Erases one stored event (`DELETE /v1/events/{id}?space=`). */
-  async delete(id: string, space: string, options: IdempotentOptions = {}): Promise<ResponseMeta> {
-    return this.#client.empty("DELETE", `/v1/events/${seg(id)}`, {
-      query: { space },
+  /**
+   * The event's latest verdict: the final one once it exists, else the one
+   * its call answered with (`GET /v1/spaces/{space}/events/{id}/verdict`).
+   */
+  async verdict(
+    space: string,
+    id: string,
+    options: RequestOptions = {},
+  ): Promise<WithMeta<Verdict>> {
+    return this.#client.verdictOf(`/v1/spaces/${seg(space)}/events/${seg(id)}/verdict`, options);
+  }
+
+  /** Erases one stored event (`DELETE /v1/spaces/{space}/events/{id}`). */
+  async delete(space: string, id: string, options: IdempotentOptions = {}): Promise<ResponseMeta> {
+    return this.#client.empty("DELETE", `/v1/spaces/${seg(space)}/events/${seg(id)}`, {
       call: this.#client.call(options),
     });
   }
@@ -856,13 +1028,20 @@ export class Policies {
     this.#client = client;
   }
 
-  /** Every policy, starter policies first (`GET /v1/policies`). */
-  async list(options: RequestOptions = {}): Promise<WithMeta<Policy[]>> {
-    const answer = await this.#client.json<{ policies: Policy[] }>("GET", "/v1/policies", {
+  /**
+   * Every policy, starter policies first, then the project's own by name,
+   * page after page (`GET /v1/policies`).
+   */
+  list(options: ListOptions = {}): Pager<WithMeta<Policy>> {
+    return this.#client.pager<Policy>("/v1/policies", options);
+  }
+
+  /** One policy, a starter policy or one of the project's own (`GET /v1/policies/{name}`). */
+  async get(name: string, options: RequestOptions = {}): Promise<WithMeta<Policy>> {
+    return this.#client.json<Policy>("GET", `/v1/policies/${seg(name)}`, {
       call: this.#client.call(options),
-      required: ["policies"],
+      required: ["name"],
     });
-    return withMeta(answer.policies, answer.meta);
   }
 
   /** Creates or replaces a policy (`PUT /v1/policies/{name}`). */
@@ -886,7 +1065,7 @@ export class Policies {
   }
 }
 
-/** Calls about the tenant's lists: `targa.lists`. */
+/** Calls about the project's lists: `targa.lists`. */
 export class Lists {
   readonly #client: Targa;
   constructor(client: Targa) {
@@ -894,15 +1073,12 @@ export class Lists {
   }
 
   /**
-   * Every entry of a list from the cursor on, page after page
-   * (`GET /v1/lists/{kind}`). `limit` is the page size. The pager's `cursor`
-   * is where to read on from.
+   * Every entry of a list from the cursor on, in order of value, page after
+   * page (`GET /v1/lists/{kind}`). `limit` is the page size. The pager's
+   * `cursor` is where to read on from.
    */
-  list(
-    kind: ListKind,
-    options: { limit?: number; cursor?: string | null } & RequestOptions = {},
-  ): ListPager {
-    return new ListPager(this.#client, kind, options);
+  list(kind: ListKind, options: ListOptions = {}): Pager<WithMeta<ListEntry>> {
+    return this.#client.pager<ListEntry>(`/v1/lists/${seg(kind)}`, options);
   }
 
   /** Adds or updates an entry (`PUT /v1/lists/{kind}/{value}`). */
@@ -929,13 +1105,60 @@ export class Lists {
       call: this.#client.call(options),
     });
   }
+
+  /**
+   * Adds or updates up to 1000 entries in one call
+   * (`POST /v1/lists/{kind}/entries`): all of them, or none when one is not
+   * valid. Resolves to the entries as stored. The values travel in the body,
+   * so this also suits values a proxy might rewrite in a path.
+   */
+  async addMany(
+    kind: ListKind,
+    entries: Iterable<ListEntryInput>,
+    options: RequestOptions = {},
+  ): Promise<WithMeta<ListEntries>> {
+    return this.#client.json<ListEntries>("POST", `/v1/lists/${seg(kind)}/entries`, {
+      body: { entries: Array.from(entries) },
+      call: this.#client.call(options),
+      required: ["entries"],
+    });
+  }
+
+  /**
+   * Removes up to 1000 values in one call
+   * (`POST /v1/lists/{kind}/entries/delete`). `deleted` is how many of them
+   * were there: fewer than you sent when some were gone already, as after a
+   * try whose answer was lost.
+   */
+  async removeMany(
+    kind: ListKind,
+    values: Iterable<string>,
+    options: RequestOptions = {},
+  ): Promise<WithMeta<ListDeleted>> {
+    return this.#client.json<ListDeleted>("POST", `/v1/lists/${seg(kind)}/entries/delete`, {
+      body: { values: Array.from(values) },
+      call: this.#client.call(options),
+      required: ["deleted"],
+    });
+  }
 }
 
-/** Calls about the webhook: `targa.webhook`. */
+/** Calls about the project's webhook: `targa.webhook`. */
 export class Webhook {
   readonly #client: Targa;
   constructor(client: Targa) {
     this.#client = client;
+  }
+
+  /**
+   * The webhook's address and how its deliveries fare; never the secret
+   * (`GET /v1/webhook`). Rejects with `NotFoundError` when none is set.
+   */
+  async get(options: RequestOptions = {}): Promise<WithMeta<WebhookView>> {
+    return this.#client.json<WebhookView>("GET", "/v1/webhook", {
+      call: this.#client.call(options),
+      required: ["url", "pending"],
+    });
   }
 
   /**
@@ -970,16 +1193,34 @@ export class Webhook {
   }
 
   /**
-   * Sends the later verdicts after the cursor again; without one, every
-   * verdict kept (`POST /v1/webhook/replay`). Tried again only after
-   * `rate_limited`, so deliveries are not queued twice.
+   * Sends one signed `webhook.test` delivery to the address now and resolves
+   * to what came back (`POST /v1/webhook/test`). Tried again only after
+   * `rate_limited`, so a lost answer does not send a second test.
+   */
+  async test(options: RequestOptions = {}): Promise<WithMeta<WebhookTestResult>> {
+    return this.#client.json<WebhookTestResult>("POST", "/v1/webhook/test", {
+      call: this.#client.call(options, { retry: rateLimited }),
+      required: ["envelope_id", "delivered"],
+    });
+  }
+
+  /**
+   * Sends later verdicts again (`POST /v1/webhook/replay`): those after
+   * `cursor`, or those made at or after `since`. Name exactly one. Tried
+   * again only after `rate_limited`, so deliveries are not queued twice.
    */
   async replay(
-    cursor?: string | null,
+    from: { cursor: string; since?: undefined } | { since: Time; cursor?: undefined },
     options: RequestOptions = {},
   ): Promise<WithMeta<ReplayQueued>> {
+    const { cursor, since } = (from ?? {}) as { cursor?: string | null; since?: Time | null };
+    const hasCursor = cursor !== undefined && cursor !== null;
+    const hasSince = since !== undefined && since !== null;
+    if (hasCursor === hasSince) {
+      throw new TypeError("replay needs a cursor or a since, one of them");
+    }
     return this.#client.json<ReplayQueued>("POST", "/v1/webhook/replay", {
-      body: cursor === undefined || cursor === null ? undefined : { cursor },
+      body: hasCursor ? { cursor } : { since },
       call: this.#client.call(options, { retry: rateLimited }),
       required: ["queued"],
     });

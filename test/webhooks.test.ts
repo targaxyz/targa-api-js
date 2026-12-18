@@ -15,16 +15,19 @@ const OTHER = `whsec_${b64(Array.from({ length: 32 }, (_, i) => i + 32))}`;
 const NOW = 1_800_000_000;
 
 async function delivery(
-  options: { verdict?: unknown; secrets?: string[]; timestamp?: number } = {},
+  options: { verdict?: unknown; secrets?: string[]; timestamp?: number; envelope?: unknown } = {},
 ) {
   const timestamp = options.timestamp ?? NOW;
-  const body = JSON.stringify({
-    id: "wh_1",
-    type: "verdict.created",
-    created: "2027-02-01T10:00:00Z",
-    data: options.verdict ?? VERDICT,
-    later: 1,
-  });
+  const body = JSON.stringify(
+    options.envelope ?? {
+      id: "wh_1",
+      type: "verdict.created",
+      timestamp: "2027-02-01T10:00:00Z",
+      cursor: "vc_1042",
+      data: options.verdict ?? VERDICT,
+      later: 1,
+    },
+  );
   const signatures = await Promise.all(
     (options.secrets ?? [SECRET]).map((secret) => signWebhook(secret, "wh_1", timestamp, body)),
   );
@@ -63,7 +66,10 @@ describe("verify", () => {
     const { headers, body } = await delivery();
     const envelope = await verify(SECRET, headers, body, { now: NOW });
     expect(envelope.id).toBe("wh_1");
-    expect(envelope.type).toBe("verdict.created");
+    expect(envelope.timestamp).toBe("2027-02-01T10:00:00Z");
+    expect(envelope).not.toHaveProperty("created");
+    if (envelope.type !== "verdict.created") throw new Error("expected a verdict");
+    expect(envelope.cursor).toBe("vc_1042");
     expect(envelope.data.level).toBe("red");
     expect(envelope.later).toBe(1);
     expect(verifyWebhook).toBe(verify);
@@ -76,6 +82,25 @@ describe("verify", () => {
     expect(await verify(SECRET.replace("whsec_", ""), headers, body, { now: NOW })).toEqual(
       envelope,
     );
+  });
+
+  it("returns a test delivery, and a type it does not know, as they came", async () => {
+    const test = {
+      id: "wh_1",
+      type: "webhook.test",
+      timestamp: "2027-02-01T10:00:00Z",
+      data: { url: "https://example.com/hook" },
+    };
+    let sent = await delivery({ envelope: test });
+    const envelope = await verify(SECRET, sent.headers, sent.body, { now: NOW });
+    expect(envelope).toEqual(test);
+    if (envelope.type !== "webhook.test") throw new Error("expected a test");
+    expect(envelope.data.url).toBe("https://example.com/hook");
+    expect(envelope).not.toHaveProperty("cursor");
+
+    const later = { id: "wh_1", type: "something.new", timestamp: "t", data: [1, 2] };
+    sent = await delivery({ envelope: later });
+    expect(await verify(SECRET, sent.headers, sent.body, { now: NOW })).toEqual(later);
   });
 
   it("reads the clock when now is not given", async () => {
@@ -217,7 +242,7 @@ describe("WebhookDispatcher", () => {
     expect(await hooks.handle(sent.headers, sent.body, { now: NOW })).toBe("conversation handled");
     const [, verdict, events, actors] = seen[1] as [string, Verdict, unknown, unknown];
     expect(verdict.scope).toBe("conversation");
-    expect(verdict.case).toBe("cs_1");
+    expect(verdict.case_id).toBe("cs_1");
     expect(events).toEqual(CONVERSATION.events);
     expect(actors).toEqual(CONVERSATION.actors);
 
@@ -229,6 +254,32 @@ describe("WebhookDispatcher", () => {
     const { events: _events, actors: _actors, ...thin } = CONVERSATION;
     await hooks.dispatch({ type: "verdict.created", data: thin });
     expect(seen[3]?.slice(2)).toEqual([[], []]);
+  });
+
+  it("routes a test delivery to its handler", async () => {
+    const test = {
+      id: "wh_1",
+      type: "webhook.test",
+      timestamp: "2027-02-01T10:00:00Z",
+      data: { url: "https://example.com/hook" },
+    };
+    const seen: unknown[] = [];
+    const hooks = new WebhookDispatcher(SECRET).onEventVerdict((verdict) => seen.push(verdict));
+    const sent = await delivery({ envelope: test });
+    // Without a handler it is ignored, and never taken for a verdict.
+    expect(await hooks.handle(sent.headers, sent.body, { now: NOW })).toBeUndefined();
+    expect(seen).toEqual([]);
+
+    expect(
+      hooks.onTest((envelope) => {
+        seen.push(envelope);
+        return envelope.data.url;
+      }),
+    ).toBe(hooks);
+    expect(await hooks.handle(sent.headers, sent.body, { now: NOW })).toBe(
+      "https://example.com/hook",
+    );
+    expect(seen).toEqual([test]);
   });
 
   it("ignores what it does not know", async () => {
