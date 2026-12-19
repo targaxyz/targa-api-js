@@ -5,7 +5,12 @@
   "license": "MIT",
   "author": "Targa",
   "homepage": "https://targa.dev/api/docs",
-  "keywords": ["targa", "moderation", "spam", "trust-and-safety"],
+  "keywords": [
+    "targa",
+    "moderation",
+    "spam",
+    "trust-and-safety"
+  ],
   "type": "module",
   "sideEffects": false,
   "main": "./dist/index.cjs",
@@ -24,7 +29,9 @@
     },
     "./package.json": "./package.json"
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "engines": {
     "node": ">=20"
   },
@@ -41,5 +48,9 @@
     "tsup": "^8.3.0",
     "typescript": "^5.6.0",
     "vitest": "^3.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/targaxyz/targa-api-js.git"
   }
 }

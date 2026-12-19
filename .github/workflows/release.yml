@@ -1,0 +1,25 @@
+# Publishes to npm when a GitHub release is published, or when run by hand
+# from the Actions tab. Uses npm trusted publishing: no token is stored
+# anywhere. The package must first exist on npm and be linked to this
+# repository and workflow in its settings on npmjs.com.
+name: release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+      - run: npm publish --access public
