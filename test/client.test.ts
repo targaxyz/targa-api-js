@@ -1422,6 +1422,18 @@ describe("spaces, actors and events", () => {
     expect((error.cause as Error).message).toBe("connection lost");
   });
 
+  it("names the wrong content type even when the body cannot be cancelled", async () => {
+    const body = new ReadableStream({
+      cancel() {
+        throw new Error("already gone");
+      },
+    });
+    const mock = new Mock(raw(200, body, { "content-type": "text/html" }));
+    const error = await rejection(collect(mock.client().spaces.export("s1")));
+    expect(error).toBeInstanceOf(UnexpectedResponseError);
+    expect(String(error)).toContain("the export is not NDJSON (content type text/html)");
+  });
+
   it("export closes the stream when the caller stops early", async () => {
     let cancelled = 0;
     const body = new ReadableStream<Uint8Array>({
