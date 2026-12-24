@@ -102,6 +102,10 @@ export interface ContentRule {
   action: Action;
 }
 
+export type Platform = "community" | "classifieds" | "dating" | "jobs" | "rentals" | "gaming" | "support_chat";
+/** What users may do with something that is not harmful by itself. */
+export type May = "allow" | "flag" | "remove";
+
 export interface SettingsPatch {
   mode?: Mode;
   strictness?: Strictness;
@@ -118,6 +122,14 @@ export interface SettingsPatch {
   conversation_observe?: boolean;
   conversation_partner_action?: PartnerAction;
   conversation_case_hours?: number;
+  platform?: Platform;
+  may_share_contacts?: May;
+  may_move_app?: May;
+  may_ask_money?: May;
+  may_pay_outside?: May;
+  may_ask_documents?: May;
+  may_post_links?: May;
+  may_advertise?: May;
   [key: string]: unknown;
 }
 
